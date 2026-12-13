@@ -57,6 +57,7 @@
 
 #include "hw/xbox/xbox.h"
 #include "smbus.h"
+#include "game_patches.h"
 
 #define MAX_IDE_BUS 2
 
@@ -338,6 +339,8 @@ void xbox_init_common(MachineState *machine,
 
     /* FIXME: Stub the memory controller */
     pci_create_simple(pci_bus, PCI_DEVFN(0, 3), "pci-testdev");
+
+    xbox_game_patches_init();
 
     if (pci_bus_out) {
         *pci_bus_out = pci_bus;

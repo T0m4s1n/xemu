@@ -373,3 +373,9 @@ perf:
   cache_shaders:
     type: bool
     default: true
+
+game_patches:
+  # Ninja Gaiden Black (USA): damage dealt to enemies, in percent (100 = off)
+  ngb_damage_percent:
+    type: integer
+    default: 100
