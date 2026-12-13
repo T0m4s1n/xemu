@@ -342,6 +342,7 @@ static int get_workgroup_size_for_output_units(PGRAPHVkState *r, int output_unit
 
     while (group_size > 1) {
         if (group_size > r->device_props.limits.maxComputeWorkGroupSize[0]) {
+            group_size /= 2; /* previously `continue` here looped forever */
             continue;
         }
         if (output_units % group_size == 0) {

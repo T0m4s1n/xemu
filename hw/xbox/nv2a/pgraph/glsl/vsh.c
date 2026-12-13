@@ -154,11 +154,11 @@ void pgraph_glsl_set_vsh_state(PGRAPHState *pg, VshState *vsh)
 
     vsh->point_params_enable = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CSV0_D),
                                         NV_PGRAPH_CSV0_D_POINTPARAMSENABLE);
-    vsh->point_size = pgraph_reg_r(pg, NV_PGRAPH_POINTSIZE) / 8.0f;
-    if (vsh->point_params_enable) {
-        for (int i = 0; i < 8; i++) {
-            vsh->point_params[i] = pg->point_params[i];
-        }
+    /* point_params are passed as the pointParams uniform and point_size is
+     * only baked into the shader when point params are disabled. Keep unused
+     * values out of the cache key so they cannot create duplicate shaders. */
+    if (!vsh->point_params_enable) {
+        vsh->point_size = pgraph_reg_r(pg, NV_PGRAPH_POINTSIZE) / 8.0f;
     }
 
     vsh->smooth_shading = GET_MASK(pgraph_reg_r(pg, NV_PGRAPH_CONTROL_3),

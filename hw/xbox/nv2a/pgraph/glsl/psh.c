@@ -95,8 +95,12 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
 
     state->alpha_test = pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0) &
                         NV_PGRAPH_CONTROL_0_ALPHATESTENABLE;
-    state->alpha_func = (enum PshAlphaFunc)GET_MASK(
-        pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0), NV_PGRAPH_CONTROL_0_ALPHAFUNC);
+    /* alpha_func only affects code generation when alpha test is on */
+    if (state->alpha_test) {
+        state->alpha_func = (enum PshAlphaFunc)GET_MASK(
+            pgraph_reg_r(pg, NV_PGRAPH_CONTROL_0),
+            NV_PGRAPH_CONTROL_0_ALPHAFUNC);
+    }
 
     state->point_sprite = point_sprite_mode_enabled(pg);
 
@@ -241,6 +245,15 @@ void pgraph_glsl_set_psh_state(PGRAPHState *pg, PshState *state)
         }
 
         state->conv_tex[i] = kernel;
+    }
+
+    /* shadow_depth_func is only read for shadow-map texture stages */
+    bool any_shadow_map = false;
+    for (int i = 0; i < 4; i++) {
+        any_shadow_map |= state->shadow_map[i];
+    }
+    if (!any_shadow_map) {
+        state->shadow_depth_func = 0;
     }
 
     state->surface_zeta_format = pg->surface_shape.zeta_format;

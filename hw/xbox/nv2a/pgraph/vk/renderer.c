@@ -160,6 +160,9 @@ static void pgraph_vk_pre_savevm_wait(NV2AState *d)
 
 static void pgraph_vk_pre_shutdown_trigger(NV2AState *d)
 {
+    /* Persist driver pipeline binaries so the next session skips recompiles.
+     * The pipeline cache object is internally synchronized. */
+    pgraph_vk_save_pipeline_cache(&d->pgraph);
     // qatomic_set(&d->pgraph.vk_renderer_state->shader_cache_writeback_pending, true);
     // qemu_event_reset(&d->pgraph.vk_renderer_state->shader_cache_writeback_complete);
 }

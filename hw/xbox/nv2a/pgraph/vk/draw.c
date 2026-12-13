@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/fast-hash.h"
+#include "ui/xemu-settings.h"
 #include "renderer.h"
 #include <math.h>
 
@@ -121,19 +122,96 @@ static bool pipeline_cache_entry_compare(Lru *lru, LruNode *node,
     return memcmp(&snode->key, key, sizeof(PipelineKey));
 }
 
+static char *pipeline_cache_path(void)
+{
+    return g_strdup_printf("%svk_pipeline_cache.bin",
+                           xemu_settings_get_base_path());
+}
+
+/* Accept a saved cache only if its header matches this exact GPU/driver. */
+static bool pipeline_cache_data_valid(PGRAPHVkState *r, const uint8_t *data,
+                                      size_t len)
+{
+    struct {
+        uint32_t header_size;
+        uint32_t header_version;
+        uint32_t vendor_id;
+        uint32_t device_id;
+        uint8_t uuid[VK_UUID_SIZE];
+    } hdr;
+
+    if (len < sizeof(hdr)) {
+        return false;
+    }
+    memcpy(&hdr, data, sizeof(hdr));
+    return hdr.header_size >= sizeof(hdr) && hdr.header_size <= len &&
+           hdr.header_version == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+           hdr.vendor_id == r->device_props.vendorID &&
+           hdr.device_id == r->device_props.deviceID &&
+           !memcmp(hdr.uuid, r->device_props.pipelineCacheUUID, VK_UUID_SIZE);
+}
+
+void pgraph_vk_save_pipeline_cache(PGRAPHState *pg)
+{
+    PGRAPHVkState *r = pg->vk_renderer_state;
+
+    if (!g_config.perf.cache_shaders || r->vk_pipeline_cache == VK_NULL_HANDLE) {
+        return;
+    }
+
+    size_t size = 0;
+    if (vkGetPipelineCacheData(r->device, r->vk_pipeline_cache, &size, NULL) !=
+            VK_SUCCESS ||
+        size == 0) {
+        return;
+    }
+    void *data = g_malloc(size);
+    if (vkGetPipelineCacheData(r->device, r->vk_pipeline_cache, &size, data) ==
+        VK_SUCCESS) {
+        char *path = pipeline_cache_path();
+        if (!g_file_set_contents(path, data, size, NULL)) {
+            fprintf(stderr, "nv2a: failed to write %s\n", path);
+        }
+        g_free(path);
+    }
+    g_free(data);
+}
+
 static void init_pipeline_cache(PGRAPHState *pg)
 {
     PGRAPHVkState *r = pg->vk_renderer_state;
 
+    gchar *initial_data = NULL;
+    gsize initial_size = 0;
+    if (g_config.perf.cache_shaders) {
+        char *path = pipeline_cache_path();
+        if (g_file_get_contents(path, &initial_data, &initial_size, NULL) &&
+            !pipeline_cache_data_valid(r, (const uint8_t *)initial_data,
+                                       initial_size)) {
+            g_free(initial_data);
+            initial_data = NULL;
+            initial_size = 0;
+        }
+        g_free(path);
+    }
+
     VkPipelineCacheCreateInfo cache_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
         .flags = 0,
-        .initialDataSize = 0,
-        .pInitialData = NULL,
+        .initialDataSize = initial_size,
+        .pInitialData = initial_data,
         .pNext = NULL,
     };
-    VK_CHECK(vkCreatePipelineCache(r->device, &cache_info, NULL,
-                                   &r->vk_pipeline_cache));
+    VkResult result = vkCreatePipelineCache(r->device, &cache_info, NULL,
+                                            &r->vk_pipeline_cache);
+    if (result != VK_SUCCESS && initial_data) {
+        cache_info.initialDataSize = 0;
+        cache_info.pInitialData = NULL;
+        result = vkCreatePipelineCache(r->device, &cache_info, NULL,
+                                       &r->vk_pipeline_cache);
+    }
+    VK_CHECK(result);
+    g_free(initial_data);
 
     const size_t pipeline_cache_size = 2048;
     lru_init(&r->pipeline_cache);
@@ -157,7 +235,9 @@ static void finalize_pipeline_cache(PGRAPHState *pg)
     g_free(r->pipeline_cache_entries);
     r->pipeline_cache_entries = NULL;
 
+    pgraph_vk_save_pipeline_cache(pg);
     vkDestroyPipelineCache(r->device, r->vk_pipeline_cache, NULL);
+    r->vk_pipeline_cache = VK_NULL_HANDLE;
 }
 
 static char const *const quad_glsl =

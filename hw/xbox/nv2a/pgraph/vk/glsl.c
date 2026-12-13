@@ -17,6 +17,9 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "qemu/osdep.h"
+#include "qemu/fast-hash.h"
+#include "xemu-version.h"
 #include "ui/xemu-settings.h"
 #include "renderer.h"
 
@@ -140,9 +143,161 @@ void pgraph_vk_finalize_glsl_compiler(void)
     glslang_finalize_process();
 }
 
+static GByteArray *compile_glsl_to_spv_uncached(PGRAPHVkState *r,
+                                                glslang_stage_t stage,
+                                                const char *glsl_source);
+
+/*
+ * On-disk SPIR-V cache. glslang (preprocess + parse + link + optimize) runs on
+ * the render thread for every new shader module and is the largest part of a
+ * shader-miss stall. Cache files store the full GLSL source and are only used
+ * on an exact match, so a hash collision can never yield a wrong shader.
+ */
+#define SPV_CACHE_MAGIC 0x56505358 /* "XSPV" */
+#define SPV_CACHE_FORMAT 1
+
+typedef struct SpvCacheHeader {
+    uint32_t magic;
+    uint32_t format;
+    uint32_t stage;
+    uint32_t vk_api_version;
+    uint32_t version_len;
+    uint32_t glsl_len;
+    uint32_t spv_len;
+} SpvCacheHeader;
+
+static bool spv_cache_enabled(void)
+{
+    return g_config.perf.cache_shaders &&
+           !g_config.display.vulkan.debug_shaders;
+}
+
+static char *spv_cache_path(uint64_t hash)
+{
+    return g_strdup_printf("%svk_spirv_cache" G_DIR_SEPARATOR_S "%016" PRIx64
+                           ".spv",
+                           xemu_settings_get_base_path(), hash);
+}
+
+static uint64_t spv_cache_key(PGRAPHVkState *r, glslang_stage_t stage,
+                              const char *glsl, size_t glsl_len)
+{
+    uint64_t h = fast_hash((const uint8_t *)glsl, glsl_len);
+    uint64_t salt[3] = { h, ((uint64_t)stage << 32) | r->vk_api_version,
+                         fast_hash((const uint8_t *)xemu_version,
+                                   strlen(xemu_version)) };
+    return fast_hash((const uint8_t *)salt, sizeof(salt));
+}
+
+static GByteArray *spv_cache_load(PGRAPHVkState *r, glslang_stage_t stage,
+                                  const char *glsl, size_t glsl_len,
+                                  uint64_t hash)
+{
+    char *path = spv_cache_path(hash);
+    gchar *contents = NULL;
+    gsize len = 0;
+    GByteArray *result = NULL;
+
+    if (!g_file_get_contents(path, &contents, &len, NULL)) {
+        goto out;
+    }
+
+    SpvCacheHeader hdr;
+    if (len < sizeof(hdr)) {
+        goto out;
+    }
+    memcpy(&hdr, contents, sizeof(hdr));
+    size_t vlen = strlen(xemu_version);
+    if (hdr.magic != SPV_CACHE_MAGIC || hdr.format != SPV_CACHE_FORMAT ||
+        hdr.stage != (uint32_t)stage ||
+        hdr.vk_api_version != r->vk_api_version || hdr.version_len != vlen ||
+        hdr.glsl_len != glsl_len || hdr.spv_len == 0 || hdr.spv_len % 4 ||
+        len != sizeof(hdr) + (size_t)hdr.version_len + hdr.glsl_len +
+                   hdr.spv_len) {
+        goto out;
+    }
+
+    const char *p = contents + sizeof(hdr);
+    if (memcmp(p, xemu_version, vlen) != 0) {
+        goto out;
+    }
+    p += vlen;
+    if (memcmp(p, glsl, glsl_len) != 0) {
+        goto out;
+    }
+    p += glsl_len;
+
+    result = g_byte_array_sized_new(hdr.spv_len);
+    g_byte_array_append(result, (const guint8 *)p, hdr.spv_len);
+
+out:
+    g_free(contents);
+    g_free(path);
+    return result;
+}
+
+static void spv_cache_store(PGRAPHVkState *r, glslang_stage_t stage,
+                            const char *glsl, size_t glsl_len, uint64_t hash,
+                            GByteArray *spv)
+{
+    char *dir = g_strdup_printf("%svk_spirv_cache",
+                                xemu_settings_get_base_path());
+    g_mkdir_with_parents(dir, 0755);
+    g_free(dir);
+
+    size_t vlen = strlen(xemu_version);
+    SpvCacheHeader hdr = {
+        .magic = SPV_CACHE_MAGIC,
+        .format = SPV_CACHE_FORMAT,
+        .stage = stage,
+        .vk_api_version = r->vk_api_version,
+        .version_len = vlen,
+        .glsl_len = glsl_len,
+        .spv_len = spv->len,
+    };
+
+    GByteArray *buf = g_byte_array_sized_new(sizeof(hdr) + vlen + glsl_len +
+                                             spv->len);
+    g_byte_array_append(buf, (const guint8 *)&hdr, sizeof(hdr));
+    g_byte_array_append(buf, (const guint8 *)xemu_version, vlen);
+    g_byte_array_append(buf, (const guint8 *)glsl, glsl_len);
+    g_byte_array_append(buf, spv->data, spv->len);
+
+    char *path = spv_cache_path(hash);
+    /* g_file_set_contents writes to a temp file and renames atomically */
+    if (!g_file_set_contents(path, (const gchar *)buf->data, buf->len, NULL)) {
+        fprintf(stderr, "nv2a: failed to write SPIR-V cache file %s\n", path);
+    }
+    g_free(path);
+    g_byte_array_unref(buf);
+}
+
 GByteArray *pgraph_vk_compile_glsl_to_spv(PGRAPHVkState *r,
                                           glslang_stage_t stage,
                                           const char *glsl_source)
+{
+    if (!spv_cache_enabled()) {
+        return compile_glsl_to_spv_uncached(r, stage, glsl_source);
+    }
+
+    size_t glsl_len = strlen(glsl_source);
+    uint64_t hash = spv_cache_key(r, stage, glsl_source, glsl_len);
+
+    GByteArray *spv = spv_cache_load(r, stage, glsl_source, glsl_len, hash);
+    if (spv) {
+        return spv;
+    }
+
+    spv = compile_glsl_to_spv_uncached(r, stage, glsl_source);
+    if (spv) {
+        spv_cache_store(r, stage, glsl_source, glsl_len, hash, spv);
+    }
+    return spv;
+}
+
+static GByteArray *compile_glsl_to_spv_uncached(PGRAPHVkState *r,
+                                                glslang_stage_t stage,
+                                                const char *glsl_source)
 {
     glslang_target_client_version_t client_version;
     glslang_target_language_version_t target_spv;
@@ -229,8 +384,10 @@ GByteArray *pgraph_vk_compile_glsl_to_spv(PGRAPHVkState *r,
         return NULL;
     }
 
+    /* The SPIR-V validator only reports problems; skip it outside debug runs
+     * to shorten the shader-miss stall on the render thread. */
     glslang_spv_options_t spv_options = {
-        .validate = true,
+        .validate = g_config.display.vulkan.debug_shaders,
     };
 
     if (g_config.display.vulkan.debug_shaders) {
