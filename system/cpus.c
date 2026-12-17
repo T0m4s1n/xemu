@@ -47,6 +47,10 @@
 #include "hw/boards.h"
 #include "hw/hw.h"
 #include "trace.h"
+#include "qemu/timer.h"
+
+/* xemu: total time vCPUs spent halted (idle), read by XEMU_PERF_LOG */
+int64_t xemu_vcpu_idle_ns;
 
 #ifdef CONFIG_LINUX
 
@@ -469,7 +473,9 @@ void qemu_process_cpu_events(CPUState *cpu)
             slept = true;
             qemu_plugin_vcpu_idle_cb(cpu);
         }
+        int64_t idle_start = get_clock();
         qemu_cond_wait(cpu->halt_cond, &bql);
+        qatomic_add(&xemu_vcpu_idle_ns, get_clock() - idle_start);
     }
     if (slept) {
         qemu_plugin_vcpu_resume_cb(cpu);

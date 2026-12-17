@@ -145,6 +145,9 @@ const char *nv2a_profile_get_counter_name(unsigned int cnt);
 int nv2a_profile_get_counter_value(unsigned int cnt);
 void nv2a_profile_increment(void);
 void nv2a_profile_flip_stall(void);
+bool nv2a_perf_enabled(void);
+void nv2a_perf_add_pfifo_wait(int64_t ns);
+void nv2a_perf_add_flip_stall(int64_t ns);
 
 static inline void nv2a_profile_inc_counter(enum NV2A_PROF_COUNTERS_ENUM cnt)
 {

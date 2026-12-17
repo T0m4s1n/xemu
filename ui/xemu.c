@@ -744,6 +744,7 @@ static void process_vblank(struct xemu_console *scon)
     assert(bql_locked());
 
     update_fps();
+    nv2a_perf_vblank();
 
 #if 0
     static uint64_t last_ns = 0;

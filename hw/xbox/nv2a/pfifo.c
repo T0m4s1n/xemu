@@ -477,7 +477,11 @@ void *pfifo_thread(void *arg)
             qemu_cond_broadcast(&d->pfifo.fifo_idle_cond);
 
             // Both the pusher and puller are waiting for some action
+            int64_t wait_start = get_clock();
             qemu_cond_wait(&d->pfifo.fifo_cond, &d->pfifo.lock);
+            if (nv2a_perf_enabled()) {
+                nv2a_perf_add_pfifo_wait(get_clock() - wait_start);
+            }
         }
 
         if (d->exiting) {

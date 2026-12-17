@@ -978,7 +978,11 @@ DEF_METHOD(NV097, FLIP_STALL)
 {
     trace_nv2a_pgraph_flip_stall();
     d->pgraph.renderer->ops.surface_update(d, false, true, true);
+    int64_t flip_start = get_clock();
     d->pgraph.renderer->ops.flip_stall(d);
+    if (nv2a_perf_enabled()) {
+        nv2a_perf_add_flip_stall(get_clock() - flip_start);
+    }
     nv2a_profile_flip_stall();
     pg->waiting_for_flip = true;
 }
