@@ -172,6 +172,9 @@ typedef struct PGRAPHGLState {
      * samples gl_display_buffer, and the previous flip's fence. */
     GLsync display_fence;
     GLsync flip_fence;
+    /* read framebuffer for GPU depth-surface-to-texture copies */
+    GLuint zeta_read_fbo;
+
     /* what gl_display_buffer currently shows, to skip redundant syncs */
     bool display_valid;
     const void *display_surface;

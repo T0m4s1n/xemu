@@ -377,6 +377,11 @@ perf:
   gl_relaxed_sync:
     type: bool
     default: true
+  # OpenGL: copy depth surfaces sampled as depth textures (shadow maps) on the
+  # GPU instead of downloading them to guest RAM and re-uploading every frame
+  gl_zeta_to_texture:
+    type: bool
+    default: true
 
 game_patches:
   # Ninja Gaiden Black (USA): damage dealt to enemies, in percent (100 = off)

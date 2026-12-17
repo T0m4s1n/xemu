@@ -308,6 +308,62 @@ static void render_surface_to_texture_slow(NV2AState *d,
     glBindTexture(texture->gl_target, texture->gl_texture);
 }
 
+static void render_zeta_surface_to_texture(NV2AState *d,
+                                           SurfaceBinding *surface,
+                                           TextureBinding *texture,
+                                           TextureShape *texture_shape,
+                                           int texture_unit)
+{
+    PGRAPHState *pg = &d->pgraph;
+    PGRAPHGLState *r = pg->gl_renderer_state;
+
+    unsigned int width = texture_shape->width, height = texture_shape->height;
+    pgraph_apply_scaling_factor(pg, &width, &height);
+    unsigned int src_width = surface->width, src_height = surface->height;
+    pgraph_apply_scaling_factor(pg, &src_width, &src_height);
+
+    /* Give the texture the surface's own depth format so the blit is a
+     * straight copy; the sampling swizzle set at creation is kept. */
+    glActiveTexture(GL_TEXTURE0 + texture_unit);
+    glBindTexture(texture->gl_target, texture->gl_texture);
+    glTexParameteri(texture->gl_target, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(texture->gl_target, GL_TEXTURE_MAX_LEVEL, 0);
+    glTexImage2D(texture->gl_target, 0, surface->fmt.gl_internal_format, width,
+                 height, 0, surface->fmt.gl_format, surface->fmt.gl_type, NULL);
+    glBindTexture(texture->gl_target, 0);
+
+    if (!r->zeta_read_fbo) {
+        glGenFramebuffers(1, &r->zeta_read_fbo);
+    }
+
+    GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, r->zeta_read_fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, surface->fmt.gl_attachment,
+                           GL_TEXTURE_2D, surface->gl_buffer, 0);
+    glReadBuffer(GL_NONE);
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r->s2t_rndr.fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, surface->fmt.gl_attachment,
+                           texture->gl_target, texture->gl_texture, 0);
+    glDrawBuffer(GL_NONE);
+
+    glBlitFramebuffer(0, 0, src_width, src_height, 0, 0, width, height,
+                      GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, surface->fmt.gl_attachment,
+                           texture->gl_target, 0, 0);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, surface->fmt.gl_attachment,
+                           GL_TEXTURE_2D, 0, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, r->gl_framebuffer);
+    if (scissor) {
+        glEnable(GL_SCISSOR_TEST);
+    }
+    glBindTexture(texture->gl_target, texture->gl_texture);
+    ASSERT_NO_GL_ERROR();
+}
+
 /* Note: This function is intended to be called before PGRAPH configures GL
  * state for rendering; it will configure GL state here but only restore a
  * couple of items.
@@ -325,6 +381,12 @@ void pgraph_gl_render_surface_to_texture(NV2AState *d, SurfaceBinding *surface,
     assert(texture_shape->color_format < ARRAY_SIZE(kelvin_color_format_gl_map));
 
     nv2a_profile_inc_counter(NV2A_PROF_SURF_TO_TEX);
+
+    if (!surface->color) {
+        render_zeta_surface_to_texture(d, surface, texture, texture_shape,
+                                       texture_unit);
+        return;
+    }
 
     if (!surface_to_texture_can_fastpath(surface, texture_shape)) {
         render_surface_to_texture_slow(d, surface, texture,
@@ -350,6 +412,30 @@ void pgraph_gl_render_surface_to_texture(NV2AState *d, SurfaceBinding *surface,
         r->shader_binding ? r->shader_binding->gl_program : 0);
 }
 
+/*
+ * A depth surface sampled as a depth texture of the same layout (typically a
+ * shadow map) can be copied on the GPU with a depth blit, as long as the GL
+ * texture can use the surface's own depth format.
+ */
+static bool zeta_surface_to_texture_compatible(const SurfaceBinding *surface,
+                                               const TextureShape *shape)
+{
+    if (!g_config.perf.gl_zeta_to_texture || surface->swizzle ||
+        shape->cubemap || shape->levels > 1 || surface->shape.z_format) {
+        return false; /* float depth uses a different GL surface format */
+    }
+    switch (surface->shape.zeta_format) {
+    case NV097_SET_SURFACE_FORMAT_ZETA_Z16:
+        return shape->color_format ==
+               NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_DEPTH_Y16_FIXED;
+    case NV097_SET_SURFACE_FORMAT_ZETA_Z24S8:
+        return shape->color_format ==
+               NV097_SET_TEXTURE_FORMAT_COLOR_LU_IMAGE_DEPTH_X8_Y24_FIXED;
+    default:
+        return false;
+    }
+}
+
 bool pgraph_gl_check_surface_to_texture_compatibility(
     const SurfaceBinding *surface,
     const TextureShape *shape)
@@ -367,7 +453,7 @@ bool pgraph_gl_check_surface_to_texture_compatibility(
 
     if (!surface->color) {
         // FIXME: Support zeta to color
-        return false;
+        return zeta_surface_to_texture_compatible(surface, shape);
     }
 
     if (shape->cubemap) {
