@@ -13,6 +13,6 @@ nv2a_vsh_cpu = declare_dependency(include_directories: nv2a_vsh_cpu_subproj.incl
 
 libgloffscreen = static_library('libgloffscreen',
                           sources: files('gloffscreen/common.c', 'gloffscreen/sdl.c'),
-                          dependencies: sdl)
+                          dependencies: [sdl, epoxy])
 gloffscreen = declare_dependency(link_with: libgloffscreen,
                            include_directories: ['gloffscreen'])
