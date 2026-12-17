@@ -143,6 +143,32 @@ const NV2ABlockInfo blocktable[NV_NUM_BLOCKS] = {
 };
 #undef ENTRY
 
+/* XEMU_PERF_LOG: wrap each MMIO block to count and time guest accesses */
+typedef struct PerfBlockCtx {
+    NV2AState *d;
+    int idx;
+} PerfBlockCtx;
+static PerfBlockCtx perf_block_ctx[NV_NUM_BLOCKS];
+static MemoryRegionOps perf_block_ops[NV_NUM_BLOCKS];
+
+static uint64_t perf_block_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PerfBlockCtx *c = opaque;
+    int64_t t = get_clock();
+    uint64_t v = blocktable[c->idx].ops.read(c->d, addr, size);
+    nv2a_perf_mmio(c->idx, false, get_clock() - t);
+    return v;
+}
+
+static void perf_block_write(void *opaque, hwaddr addr, uint64_t val,
+                             unsigned size)
+{
+    PerfBlockCtx *c = opaque;
+    int64_t t = get_clock();
+    blocktable[c->idx].ops.write(c->d, addr, val, size);
+    nv2a_perf_mmio(c->idx, true, get_clock() - t);
+}
+
 static int nv2a_get_bpp(VGACommonState *s)
 {
     NV2AState *d = container_of(s, NV2AState, vga);
@@ -359,9 +385,19 @@ static void nv2a_realize(PCIDevice *dev, Error **errp)
 
     for (int i=0; i < ARRAY_SIZE(blocktable); i++) {
         if (!blocktable[i].name) continue;
-        memory_region_init_io(&d->block_mmio[i], OBJECT(dev),
-                              &blocktable[i].ops, d,
-                              blocktable[i].name, blocktable[i].size);
+        if (nv2a_perf_enabled()) {
+            perf_block_ctx[i] = (PerfBlockCtx){ .d = d, .idx = i };
+            perf_block_ops[i] = blocktable[i].ops;
+            perf_block_ops[i].read = perf_block_read;
+            perf_block_ops[i].write = perf_block_write;
+            memory_region_init_io(&d->block_mmio[i], OBJECT(dev),
+                                  &perf_block_ops[i], &perf_block_ctx[i],
+                                  blocktable[i].name, blocktable[i].size);
+        } else {
+            memory_region_init_io(&d->block_mmio[i], OBJECT(dev),
+                                  &blocktable[i].ops, d,
+                                  blocktable[i].name, blocktable[i].size);
+        }
         memory_region_add_subregion(&d->mmio, blocktable[i].offset,
                                     &d->block_mmio[i]);
     }

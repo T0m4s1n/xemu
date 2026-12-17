@@ -33,6 +33,17 @@ static int perf_enabled = -1;
 static int64_t perf_window_start_ns, perf_vcpu_idle_prev_ns;
 static uint32_t perf_flips, perf_vblanks;
 static int64_t perf_pfifo_wait_ns, perf_flip_stall_ns;
+static int64_t perf_vcpu_dl_wait_ns, perf_download_ns;
+static uint32_t perf_mmio_count[NV_NUM_BLOCKS][2];
+static int64_t perf_mmio_ns[NV_NUM_BLOCKS][2];
+extern uint64_t xemu_notdirty_writes, xemu_tlb_reset_dirty_calls; /* cputlb.c */
+static uint64_t perf_notdirty_prev, perf_tlbreset_prev;
+
+void nv2a_perf_mmio(int block, bool write, int64_t ns)
+{
+    qatomic_inc(&perf_mmio_count[block][write]);
+    qatomic_add(&perf_mmio_ns[block][write], ns);
+}
 static int64_t perf_max_frame_us, perf_last_inc_us;
 static uint32_t perf_counters[NV2A_PROF__COUNT];
 
@@ -53,6 +64,16 @@ void nv2a_perf_add_pfifo_wait(int64_t ns)
 void nv2a_perf_add_flip_stall(int64_t ns)
 {
     qatomic_add(&perf_flip_stall_ns, ns);
+}
+
+void nv2a_perf_add_vcpu_dl_wait(int64_t ns)
+{
+    qatomic_add(&perf_vcpu_dl_wait_ns, ns);
+}
+
+void nv2a_perf_add_download(int64_t ns)
+{
+    qatomic_add(&perf_download_ns, ns);
 }
 
 void nv2a_perf_vblank(void)
@@ -76,6 +97,8 @@ void nv2a_perf_vblank(void)
     double pfifo_busy =
         100.0 - 100.0 * qatomic_xchg(&perf_pfifo_wait_ns, 0) / elapsed;
     double flip_ms = qatomic_xchg(&perf_flip_stall_ns, 0) / 1e6;
+    double vcpu_dl_ms = qatomic_xchg(&perf_vcpu_dl_wait_ns, 0) / 1e6;
+    double dl_ms = qatomic_xchg(&perf_download_ns, 0) / 1e6;
     uint32_t c[NV2A_PROF__COUNT];
     for (int i = 0; i < NV2A_PROF__COUNT; i++) {
         c[i] = qatomic_xchg(&perf_counters[i], 0);
@@ -83,14 +106,37 @@ void nv2a_perf_vblank(void)
     fprintf(stderr,
             "perf: fps=%u vblank=%u frame_max=%.1fms vcpu_idle=%.0f%% "
             "pfifo_busy=%.0f%% flip_finish=%.1fms draws=%u shader_gen=%u "
-            "surf_down=%u surf_up=%u tex_up=%u surf2tex=%u surf2tex_slow=%u\n",
+            "surf_down=%u surf_up=%u tex_up=%u surf2tex=%u surf2tex_slow=%u "
+            "vcpu_dl_wait=%.1fms dl_time=%.1fms\n",
             qatomic_xchg(&perf_flips, 0), qatomic_xchg(&perf_vblanks, 0),
             qatomic_xchg(&perf_max_frame_us, 0) / 1000.0, vcpu_idle,
             pfifo_busy < 0 ? 0 : pfifo_busy, flip_ms,
             c[NV2A_PROF_BEGIN_ENDS], c[NV2A_PROF_SHADER_GEN],
             c[NV2A_PROF_SURF_DOWNLOAD], c[NV2A_PROF_SURF_UPLOAD],
             c[NV2A_PROF_TEX_UPLOAD], c[NV2A_PROF_SURF_TO_TEX],
-            c[NV2A_PROF_SURF_TO_TEX_FALLBACK]);
+            c[NV2A_PROF_SURF_TO_TEX_FALLBACK], vcpu_dl_ms, dl_ms);
+
+    uint64_t nd = qatomic_read(&xemu_notdirty_writes);
+    uint64_t tr = qatomic_read(&xemu_tlb_reset_dirty_calls);
+    char mmio[512];
+    int n = snprintf(mmio, sizeof(mmio), "perf: vcpu notdirty_writes=%" PRIu64
+                     " tlb_reset_dirty=%" PRIu64 " mmio:",
+                     nd - perf_notdirty_prev, tr - perf_tlbreset_prev);
+    perf_notdirty_prev = nd;
+    perf_tlbreset_prev = tr;
+    for (int b = 0; b < NV_NUM_BLOCKS && n < (int)sizeof(mmio) - 64; b++) {
+        uint32_t rc = qatomic_xchg(&perf_mmio_count[b][0], 0);
+        uint32_t wc = qatomic_xchg(&perf_mmio_count[b][1], 0);
+        int64_t rn = qatomic_xchg(&perf_mmio_ns[b][0], 0);
+        int64_t wn = qatomic_xchg(&perf_mmio_ns[b][1], 0);
+        if (rc || wc) {
+            n += snprintf(mmio + n, sizeof(mmio) - n, " %s r=%u/%.1fms w=%u/%.1fms",
+                          blocktable[b].name ? blocktable[b].name : "?", rc,
+                          rn / 1e6, wc, wn / 1e6);
+        }
+    }
+    fprintf(stderr, "%s\n", mmio);
+
     perf_window_start_ns = now;
     perf_vcpu_idle_prev_ns = idle_now;
 }

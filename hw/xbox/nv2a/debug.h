@@ -148,6 +148,9 @@ void nv2a_profile_flip_stall(void);
 bool nv2a_perf_enabled(void);
 void nv2a_perf_add_pfifo_wait(int64_t ns);
 void nv2a_perf_add_flip_stall(int64_t ns);
+void nv2a_perf_add_vcpu_dl_wait(int64_t ns);
+void nv2a_perf_add_download(int64_t ns);
+void nv2a_perf_mmio(int block, bool write, int64_t ns);
 
 static inline void nv2a_profile_inc_counter(enum NV2A_PROF_COUNTERS_ENUM cnt)
 {

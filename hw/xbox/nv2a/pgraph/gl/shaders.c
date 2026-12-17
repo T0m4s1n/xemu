@@ -252,6 +252,26 @@ static void generate_shaders(PGRAPHGLState *r, ShaderBinding *binding)
     update_shader_uniform_locs(binding);
 }
 
+/*
+ * Version tag stored with cached shader binaries. Only the release part of
+ * xemu_version is used (not the git-describe suffix), so rebuilding the same
+ * release does not throw away every compiled shader. Bump the suffix when the
+ * GLSL generator or ShaderState layout changes. Vendor and driver version are
+ * still checked separately.
+ */
+#define SHADER_CACHE_TAG_SUFFIX "+sc1"
+
+static const char *shader_cache_version(void)
+{
+    static char *tag;
+    if (!tag) {
+        size_t base = strcspn(xemu_version, "-");
+        tag = g_strdup_printf("%.*s%s", (int)base, xemu_version,
+                              SHADER_CACHE_TAG_SUFFIX);
+    }
+    return tag;
+}
+
 static const char *shader_gl_vendor = NULL;
 static const char *shader_gl_version = NULL;
 
@@ -424,7 +444,7 @@ static void shader_load_from_disk(PGRAPHState *pg, uint64_t hash)
 
     cached_xemu_version = g_malloc(cached_xemu_version_len +1);
     READ_OR_ERR(cached_xemu_version, cached_xemu_version_len);
-    if (strcmp(cached_xemu_version, xemu_version) != 0) {
+    if (strcmp(cached_xemu_version, shader_cache_version()) != 0) {
         fclose(shader_file);
         goto error;
     }
@@ -630,7 +650,7 @@ static void *shader_write_to_disk(void *arg)
 
     static uint64_t xemu_version_len = 0;
     if (xemu_version_len == 0) {
-        xemu_version_len = (uint64_t) (strlen(xemu_version) + 1);
+        xemu_version_len = (uint64_t) (strlen(shader_cache_version()) + 1);
     }
 
     qemu_mkdir(shader_bin);
@@ -652,7 +672,7 @@ static void *shader_write_to_disk(void *arg)
         } while (0)
 
     WRITE_OR_ERR(&xemu_version_len, sizeof(xemu_version_len));
-    WRITE_OR_ERR(xemu_version, xemu_version_len);
+    WRITE_OR_ERR(shader_cache_version(), xemu_version_len);
 
     WRITE_OR_ERR(&gl_vendor_len, sizeof(gl_vendor_len));
     WRITE_OR_ERR(shader_gl_vendor, gl_vendor_len);

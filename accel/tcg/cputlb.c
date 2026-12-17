@@ -918,6 +918,8 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
 {
     int mmu_idx;
 
+    qatomic_inc(&xemu_tlb_reset_dirty_calls);
+
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
@@ -1337,10 +1339,16 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
     return false;
 }
 
+/* xemu: counters for XEMU_PERF_LOG */
+uint64_t xemu_notdirty_writes;
+uint64_t xemu_tlb_reset_dirty_calls;
+
 static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
                            CPUTLBEntryFull *full, uintptr_t retaddr)
 {
     ram_addr_t ram_addr = mem_vaddr + full->xlat_section;
+
+    qatomic_inc(&xemu_notdirty_writes);
 
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
 

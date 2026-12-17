@@ -464,7 +464,11 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr, hwaddr addr,
         qatomic_set(&r->downloads_pending, true);
         pfifo_kick(d);
         qemu_mutex_unlock(&d->pfifo.lock);
+        int64_t wait_start = get_clock();
         qemu_event_wait(&r->downloads_complete);
+        if (nv2a_perf_enabled()) {
+            nv2a_perf_add_vcpu_dl_wait(get_clock() - wait_start);
+        }
     }
 }
 
@@ -729,6 +733,8 @@ static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
         return;
     }
 
+    int64_t dl_start = get_clock();
+
     trace_nv2a_pgraph_surface_download(
         surface->color ? "COLOR" : "ZETA",
         surface->swizzle ? "sz" : "lin", surface->vram_addr,
@@ -797,6 +803,10 @@ static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
     glFramebufferTexture2D(GL_FRAMEBUFFER, surface->fmt.gl_attachment,
                            GL_TEXTURE_2D, 0, 0);
     bind_current_surface(d);
+
+    if (nv2a_perf_enabled()) {
+        nv2a_perf_add_download(get_clock() - dl_start);
+    }
 }
 
 static void surface_download(NV2AState *d, SurfaceBinding *surface, bool force)
