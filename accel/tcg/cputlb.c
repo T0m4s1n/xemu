@@ -885,6 +885,10 @@ void tlb_unprotect_code(ram_addr_t ram_addr)
  *
  * Called with tlb_c.lock held.
  */
+/* xemu: counters for XEMU_PERF_LOG */
+uint64_t xemu_notdirty_writes;
+uint64_t xemu_tlb_reset_dirty_calls;
+
 static void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent,
                                          uintptr_t start, uintptr_t length)
 {
@@ -1338,10 +1342,6 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
     }
     return false;
 }
-
-/* xemu: counters for XEMU_PERF_LOG */
-uint64_t xemu_notdirty_writes;
-uint64_t xemu_tlb_reset_dirty_calls;
 
 static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
                            CPUTLBEntryFull *full, uintptr_t retaddr)
