@@ -20,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "ui/xemu-settings.h"
 #include "hw/display/vga_int.h"
 #include "hw/xbox/nv2a/debug_gl.h"
 #include "hw/xbox/nv2a/nv2a_int.h"
@@ -374,8 +375,14 @@ static void gl_fence(void)
     glDeleteSync(fence);
 }
 
+static bool relaxed_sync(void)
+{
+    return g_config.perf.gl_relaxed_sync;
+}
+
 void pgraph_gl_sync(NV2AState *d)
 {
+    PGRAPHGLState *r = d->pgraph.gl_renderer_state;
     VGADisplayParams vga_display_params;
     d->vga.get_params(&d->vga, &vga_display_params);
 
@@ -388,19 +395,54 @@ void pgraph_gl_sync(NV2AState *d)
 
     /* FIXME: Sanity check surface dimensions */
 
-    /* Wait for queued commands to complete */
-    pgraph_gl_upload_surface_data(d, surface, !tcg_enabled());
-    gl_fence();
-    ASSERT_NO_GL_ERROR();
+    if (relaxed_sync()) {
+        /*
+         * Order the work with GPU-side waits instead of draining the GPU from
+         * this thread twice per presented frame: the display context waits
+         * on the render context's fence, and the UI thread waits (also GPU
+         * side) on the display fence before it samples gl_display_buffer.
+         */
+        pgraph_gl_upload_surface_data(d, surface, !tcg_enabled());
+        GLsync render_done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
 
-    /* Render framebuffer in display context */
-    glo_set_current(g_nv2a_context_display);
-    render_display(d, surface);
-    gl_fence();
-    ASSERT_NO_GL_ERROR();
+        glo_set_current(g_nv2a_context_display);
+        glWaitSync(render_done, 0, GL_TIMEOUT_IGNORED);
+        glDeleteSync(render_done);
+        render_display(d, surface);
+        GLsync display_done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+        ASSERT_NO_GL_ERROR();
 
-    /* Switch back to original context */
-    glo_set_current(g_nv2a_context_render);
+        GLsync stale = qatomic_xchg(&r->display_fence, display_done);
+        if (stale) {
+            glDeleteSync(stale);
+        }
+
+        r->display_surface = surface;
+        r->display_vram_addr = surface->vram_addr;
+        r->display_width = surface->width;
+        r->display_height = surface->height;
+        r->display_draw_time = surface->draw_time;
+        r->display_frame_time = d->pgraph.frame_time;
+        qatomic_set(&r->display_valid, true);
+
+        glo_set_current(g_nv2a_context_render);
+    } else {
+        /* Wait for queued commands to complete */
+        pgraph_gl_upload_surface_data(d, surface, !tcg_enabled());
+        gl_fence();
+        ASSERT_NO_GL_ERROR();
+
+        /* Render framebuffer in display context */
+        glo_set_current(g_nv2a_context_display);
+        render_display(d, surface);
+        gl_fence();
+        ASSERT_NO_GL_ERROR();
+
+        /* Switch back to original context */
+        glo_set_current(g_nv2a_context_render);
+    }
 
     qatomic_set(&d->pgraph.sync_pending, false);
     qemu_event_set(&d->pgraph.sync_complete);
@@ -432,12 +474,36 @@ int pgraph_gl_get_framebuffer_surface(NV2AState *d)
         || surface->fmt.gl_format == GL_BGRA
         );
 
+    /*
+     * Nothing drawn or flipped since the last sync (e.g. a 90 Hz display
+     * showing a 60 fps game): show the same display buffer again instead of
+     * waking the PFIFO thread for another sync.
+     */
+    if (relaxed_sync() && qatomic_read(&r->display_valid) &&
+        r->display_surface == surface &&
+        r->display_vram_addr == surface->vram_addr &&
+        r->display_width == surface->width &&
+        r->display_height == surface->height &&
+        r->display_draw_time == surface->draw_time &&
+        r->display_frame_time == pg->frame_time && !surface->draw_dirty &&
+        !surface->upload_pending && !qatomic_read(&pg->sync_pending)) {
+        qemu_mutex_unlock(&d->pfifo.lock);
+        return r->gl_display_buffer;
+    }
+
     surface->frame_time = pg->frame_time;
     qemu_event_reset(&d->pgraph.sync_complete);
     qatomic_set(&pg->sync_pending, true);
     pfifo_kick(d);
     qemu_mutex_unlock(&d->pfifo.lock);
     qemu_event_wait(&d->pgraph.sync_complete);
+
+    /* GPU-side wait in the UI context for the display buffer to be ready */
+    GLsync display_done = qatomic_xchg(&r->display_fence, NULL);
+    if (display_done) {
+        glWaitSync(display_done, 0, GL_TIMEOUT_IGNORED);
+        glDeleteSync(display_done);
+    }
 
     return r->gl_display_buffer;
 }

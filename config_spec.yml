@@ -373,6 +373,10 @@ perf:
   cache_shaders:
     type: bool
     default: true
+  # OpenGL: replace CPU-blocking GPU drains on present/flip with GPU-side waits
+  gl_relaxed_sync:
+    type: bool
+    default: true
 
 game_patches:
   # Ninja Gaiden Black (USA): damage dealt to enemies, in percent (100 = off)

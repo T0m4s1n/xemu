@@ -20,6 +20,7 @@
  */
 
 #include "hw/xbox/nv2a/nv2a_int.h"
+#include "ui/xemu-settings.h"
 #include "hw/xbox/nv2a/pgraph/pgraph.h"
 #include "debug.h"
 #include "renderer.h"
@@ -101,8 +102,28 @@ static void pgraph_gl_finalize(NV2AState *d)
 
 static void pgraph_gl_flip_stall(NV2AState *d)
 {
+    PGRAPHGLState *r = d->pgraph.gl_renderer_state;
+
     NV2A_GL_DFRAME_TERMINATOR();
-    glFinish();
+
+    if (!g_config.perf.gl_relaxed_sync) {
+        glFinish();
+        return;
+    }
+
+    /*
+     * Keep at most one frame in flight: wait for the previous flip's fence
+     * and queue a new one, so this thread can build frame N+1 while the GPU
+     * renders frame N. CPU-visible results (surface downloads, queries) are
+     * synchronized where they are read, so a full drain is not needed here.
+     */
+    if (r->flip_fence) {
+        glClientWaitSync(r->flip_fence, GL_SYNC_FLUSH_COMMANDS_BIT,
+                         (GLuint64)5000000000);
+        glDeleteSync(r->flip_fence);
+    }
+    r->flip_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
 }
 
 static void pgraph_gl_flush(NV2AState *d)

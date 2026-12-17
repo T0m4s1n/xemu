@@ -205,6 +205,43 @@ static void apply_texture_parameters(PGRAPHGLState *r,
     }
 }
 
+/*
+ * XEMU_PERF_LOG: report (once per combination) textures that overlap a dirty
+ * surface without being compatible with the GPU-side surface-to-texture path,
+ * which forces a GPU->RAM download and a re-upload of the texture.
+ */
+static void log_texture_surface_overlap(const TextureShape *t, hwaddr t_addr,
+                                        size_t t_len,
+                                        const SurfaceBinding *s)
+{
+    static uint64_t seen[64];
+    static int nseen;
+    uint64_t sig = ((uint64_t)t->color_format << 56) ^
+                   ((uint64_t)s->shape.color_format << 48) ^
+                   ((uint64_t)t->width << 36) ^ ((uint64_t)t->height << 24) ^
+                   ((uint64_t)s->width << 12) ^ (uint64_t)s->height ^
+                   ((uint64_t)(t_addr - s->vram_addr) << 20) ^
+                   ((uint64_t)s->color << 63) ^ ((uint64_t)s->swizzle << 62) ^
+                   ((uint64_t)t->levels << 40) ^ ((uint64_t)t->cubemap << 61);
+    for (int i = 0; i < nseen; i++) {
+        if (seen[i] == sig) {
+            return;
+        }
+    }
+    if (nseen < 64) {
+        seen[nseen++] = sig;
+    }
+    fprintf(stderr,
+            "perf: tex-overlap-download: tex fmt=0x%x %ux%ux%u pitch=%u "
+            "levels=%u cube=%d dim=%u len=%zu off=%" PRId64 " | surf %s "
+            "fmt=0x%x %ux%u pitch=%u swizzle=%d size=%zu\n",
+            t->color_format, t->width, t->height, t->depth, t->pitch,
+            t->levels, t->cubemap, t->dimensionality, t_len,
+            (int64_t)(t_addr - s->vram_addr), s->color ? "color" : "zeta",
+            s->color ? s->shape.color_format : s->shape.zeta_format,
+            s->width, s->height, s->pitch, s->swizzle, s->size);
+}
+
 void pgraph_gl_bind_textures(NV2AState *d)
 {
     int i;
@@ -309,6 +346,10 @@ void pgraph_gl_bind_textures(NV2AState *d)
                 bool overlapping = !(surf_it->vram_addr >= tex_vram_end
                                      || texture_vram_offset >= surf_vram_end);
                 if (overlapping) {
+                    if (surf_it->draw_dirty && nv2a_perf_enabled()) {
+                        log_texture_surface_overlap(&state, texture_vram_offset,
+                                                    length, surf_it);
+                    }
                     pgraph_gl_surface_download_if_dirty(d, surf_it);
                 }
             }

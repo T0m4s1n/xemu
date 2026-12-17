@@ -168,6 +168,18 @@ typedef struct QueryReport {
 } QueryReport;
 
 typedef struct PGRAPHGLState {
+    /* gl_relaxed_sync: fence for the UI to wait on (GPU side) before it
+     * samples gl_display_buffer, and the previous flip's fence. */
+    GLsync display_fence;
+    GLsync flip_fence;
+    /* what gl_display_buffer currently shows, to skip redundant syncs */
+    bool display_valid;
+    const void *display_surface;
+    hwaddr display_vram_addr;
+    unsigned int display_width, display_height;
+    int display_draw_time;
+    int display_frame_time;
+
     GLuint gl_framebuffer;
     GLuint gl_display_buffer;
     GLint gl_display_buffer_internal_format;
