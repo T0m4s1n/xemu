@@ -60,6 +60,9 @@
 #include "system/hw_accel.h"
 #include "system/xen-mapcache.h"
 #include "trace.h"
+#ifdef XBOX
+#include "ui/xemu-settings.h"
+#endif
 
 #ifdef CONFIG_FALLOCATE_PUNCH_HOLE
 #include <linux/falloc.h>
@@ -867,11 +870,37 @@ int mem_access_callback_address_matches(CPUState *cpu, hwaddr addr, hwaddr len)
     return ret;
 }
 
+extern uint64_t xemu_tlb_full_flushes; /* cputlb.c, XEMU_PERF_LOG */
+static RAMBlock *qemu_get_ram_block(ram_addr_t addr);
+
+static bool mem_access_callback_targeted(void)
+{
+    return g_config.perf.targeted_tlb_flush;
+}
+
+/* Runs on the vCPU: refill only the TLB entries that map the watched range */
+static void mem_access_callback_flush_range(CPUState *cpu,
+                                            MemAccessCallback *cb)
+{
+    RCU_READ_LOCK_GUARD();
+    RAMBlock *block = qemu_get_ram_block(cb->addr);
+    uintptr_t start = (uintptr_t)ramblock_ptr(block, cb->addr - block->offset);
+    tlb_flush_host_range(cpu, start, cb->len);
+}
+
 static void do_mem_access_callback_insert(CPUState *cpu, run_on_cpu_data data)
 
 {
     MemAccessCallback *cb = (MemAccessCallback *)data.host_ptr;
     QTAILQ_INSERT_TAIL(&cpu->mem_access_callbacks, cb, entry);
+}
+
+static void do_mem_access_callback_insert_targeted(CPUState *cpu,
+                                                   run_on_cpu_data data)
+{
+    MemAccessCallback *cb = (MemAccessCallback *)data.host_ptr;
+    QTAILQ_INSERT_TAIL(&cpu->mem_access_callbacks, cb, entry);
+    mem_access_callback_flush_range(cpu, cb);
 }
 
 MemAccessCallback *mem_access_callback_insert(CPUState *cpu, MemoryRegion *mr,
@@ -888,10 +917,21 @@ MemAccessCallback *mem_access_callback_insert(CPUState *cpu, MemoryRegion *mr,
     cb->func = func;
     cb->opaque = opaque;
 
+    if (mem_access_callback_targeted()) {
+        /*
+         * Runs on the vCPU thread under the BQL: the list is only walked
+         * there and by BQL holders, and the TLB is only touched by its owner.
+         */
+        async_run_on_cpu(cpu, do_mem_access_callback_insert_targeted,
+                         RUN_ON_CPU_HOST_PTR(cb));
+        return cb;
+    }
+
     async_safe_run_on_cpu(cpu, do_mem_access_callback_insert,
                           RUN_ON_CPU_HOST_PTR(cb));
 
     // FIXME: flush only applicable pages
+    qatomic_inc(&xemu_tlb_full_flushes);
     tlb_flush_all_cpus_synced(cpu);
 
     return cb;
@@ -905,9 +945,25 @@ static void do_mem_access_callback_remove_by_ref(CPUState *cpu,
     g_free(cb);
 }
 
+static void do_mem_access_callback_remove_targeted(CPUState *cpu,
+                                                   run_on_cpu_data data)
+{
+    MemAccessCallback *cb = (MemAccessCallback *)data.host_ptr;
+    QTAILQ_REMOVE(&cpu->mem_access_callbacks, cb, entry);
+    /* restore the fast path for pages no other callback still watches */
+    mem_access_callback_flush_range(cpu, cb);
+    g_free(cb);
+}
+
 void mem_access_callback_remove_by_ref(CPUState *cpu, MemAccessCallback *cb)
 {
     if (!cb) {
+        return;
+    }
+
+    if (mem_access_callback_targeted()) {
+        async_run_on_cpu(cpu, do_mem_access_callback_remove_targeted,
+                         RUN_ON_CPU_HOST_PTR(cb));
         return;
     }
 
@@ -915,6 +971,7 @@ void mem_access_callback_remove_by_ref(CPUState *cpu, MemAccessCallback *cb)
                           RUN_ON_CPU_HOST_PTR(cb));
 
     // FIXME: flush only applicable pages
+    qatomic_inc(&xemu_tlb_full_flushes);
     tlb_flush_all_cpus_synced(cpu);
 }
 

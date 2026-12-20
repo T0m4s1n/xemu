@@ -37,6 +37,8 @@ static int64_t perf_vcpu_dl_wait_ns, perf_download_ns;
 static uint32_t perf_mmio_count[NV_NUM_BLOCKS][2];
 static int64_t perf_mmio_ns[NV_NUM_BLOCKS][2];
 extern uint64_t xemu_notdirty_writes, xemu_tlb_reset_dirty_calls; /* cputlb.c */
+extern uint64_t xemu_tlb_range_flushes, xemu_tlb_full_flushes;
+static uint64_t perf_tlbrange_prev, perf_tlbfull_prev;
 static uint64_t perf_notdirty_prev, perf_tlbreset_prev;
 
 void nv2a_perf_mmio(int block, bool write, int64_t ns)
@@ -118,10 +120,16 @@ void nv2a_perf_vblank(void)
 
     uint64_t nd = qatomic_read(&xemu_notdirty_writes);
     uint64_t tr = qatomic_read(&xemu_tlb_reset_dirty_calls);
-    char mmio[512];
+    char mmio[640];
+    uint64_t trf = qatomic_read(&xemu_tlb_range_flushes);
+    uint64_t tff = qatomic_read(&xemu_tlb_full_flushes);
     int n = snprintf(mmio, sizeof(mmio), "perf: vcpu notdirty_writes=%" PRIu64
-                     " tlb_reset_dirty=%" PRIu64 " mmio:",
-                     nd - perf_notdirty_prev, tr - perf_tlbreset_prev);
+                     " tlb_reset_dirty=%" PRIu64 " tlb_full_flush=%" PRIu64
+                     " tlb_range_flush=%" PRIu64 " mmio:",
+                     nd - perf_notdirty_prev, tr - perf_tlbreset_prev,
+                     tff - perf_tlbfull_prev, trf - perf_tlbrange_prev);
+    perf_tlbfull_prev = tff;
+    perf_tlbrange_prev = trf;
     perf_notdirty_prev = nd;
     perf_tlbreset_prev = tr;
     for (int b = 0; b < NV_NUM_BLOCKS && n < (int)sizeof(mmio) - 64; b++) {

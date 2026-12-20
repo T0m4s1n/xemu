@@ -944,6 +944,57 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 }
 
+#ifdef XBOX
+uint64_t xemu_tlb_range_flushes, xemu_tlb_full_flushes;
+
+static void tlb_flush_entry_host_range_locked(CPUTLBEntry *ent,
+                                              uintptr_t start,
+                                              uintptr_t length)
+{
+    uint64_t cmp = ent->addr_read;
+    if (cmp == -1) {
+        cmp = ent->addr_write;
+    }
+    if (cmp == -1) {
+        cmp = ent->addr_code;
+    }
+    if (cmp == -1) {
+        return;
+    }
+    /* MMIO entries have addend == -page, so host == 0 and never match */
+    uintptr_t host = (uintptr_t)(cmp & TARGET_PAGE_MASK) + ent->addend;
+    if (host < start + length && host + TARGET_PAGE_SIZE > start) {
+        memset(ent, -1, sizeof(*ent));
+    }
+}
+
+/*
+ * xemu: drop the TLB entries of @cpu that map host RAM in
+ * [start, start + length) so they are refilled with the current access
+ * callback flags. Unlike tlb_flush this keeps the rest of the TLB and the
+ * TB jump cache. Called only from the vCPU context.
+ */
+void tlb_flush_host_range(CPUState *cpu, uintptr_t start, uintptr_t length)
+{
+    qatomic_inc(&xemu_tlb_range_flushes);
+
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    for (int mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+        CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+        CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+        unsigned int n = tlb_n_entries(fast);
+
+        for (unsigned int i = 0; i < n; i++) {
+            tlb_flush_entry_host_range_locked(&fast->table[i], start, length);
+        }
+        for (unsigned int i = 0; i < CPU_VTLB_SIZE; i++) {
+            tlb_flush_entry_host_range_locked(&desc->vtable[i], start, length);
+        }
+    }
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+}
+#endif
+
 /* Called with tlb_c.lock held */
 static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
                                          vaddr addr)

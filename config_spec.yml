@@ -387,6 +387,12 @@ perf:
   gl_partial_cpu_access:
     type: bool
     default: true
+  # When a GPU surface is created or destroyed, invalidate only the CPU TLB
+  # entries that map its memory instead of flushing the whole TLB and the
+  # translated-code jump cache
+  targeted_tlb_flush:
+    type: bool
+    default: true
 
 game_patches:
   # Ninja Gaiden Black (USA): damage dealt to enemies, in percent (100 = off)
