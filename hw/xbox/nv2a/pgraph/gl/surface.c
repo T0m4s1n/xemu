@@ -954,7 +954,7 @@ void pgraph_gl_download_surfaces_in_range_if_dirty(PGRAPHState *pg,
     QTAILQ_FOREACH (surface, &r->surfaces, entry) {
         if (check_surface_overlaps_range(surface, start, size)) {
             WITH_DL_REASON("memory-range", pgraph_gl_surface_download_if_dirty(
-                container_of(pg, NV2AState, pgraph), surface)));
+                container_of(pg, NV2AState, pgraph), surface));
         }
     }
 }
