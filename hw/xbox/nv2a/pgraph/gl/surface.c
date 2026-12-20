@@ -29,6 +29,46 @@
 
 static const int *zeta_color_lanes(unsigned int texture_fmt);
 
+/*
+ * XEMU_PERF_LOG: record why surfaces are downloaded/uploaded, once per
+ * (reason, surface) combination, to find avoidable GPU<->RAM round trips.
+ */
+static const char *dl_reason = "other";
+
+static void perf_note_surface(const char *what, const char *reason,
+                              const SurfaceBinding *sf, hwaddr off,
+                              hwaddr len)
+{
+    if (!nv2a_perf_enabled()) {
+        return;
+    }
+    static uint64_t seen[128];
+    static int nseen;
+    uint64_t sig = (uint64_t)(uintptr_t)reason * 31 + (uint64_t)(uintptr_t)what;
+    sig = sig * 1000003 ^ sf->vram_addr;
+    sig = sig * 1000003 ^ ((uint64_t)sf->width << 16 | sf->height);
+    sig = sig * 1000003 ^ (sf->color ? sf->shape.color_format : 0x100 + sf->shape.zeta_format);
+    for (int i = 0; i < nseen; i++) {
+        if (seen[i] == sig) {
+            return;
+        }
+    }
+    if (nseen < 128) {
+        seen[nseen++] = sig;
+    }
+    fprintf(stderr,
+            "perf: surf-%s reason=%s addr=0x%" HWADDR_PRIx " %s fmt=0x%x "
+            "%ux%u pitch=%u swizzle=%d size=%zu off=0x%" HWADDR_PRIx
+            " len=0x%" HWADDR_PRIx "\n",
+            what, reason, sf->vram_addr, sf->color ? "color" : "zeta",
+            sf->color ? sf->shape.color_format : sf->shape.zeta_format,
+            sf->width, sf->height, sf->pitch, sf->swizzle, sf->size, off, len);
+}
+
+#define WITH_DL_REASON(r, stmt) \
+    do { const char *prev_ = dl_reason; dl_reason = (r); stmt; \
+         dl_reason = prev_; } while (0)
+
 static void surface_download(NV2AState *d, SurfaceBinding *surface, bool force);
 static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
                                        bool swizzle, bool flip, bool downscale,
@@ -688,10 +728,15 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr, hwaddr addr,
         if (surface->draw_dirty) {
             surface->download_pending = true;
             wait_for_downloads = true;
+            perf_note_surface(write ? "cpu-write-needs-download" :
+                                      "cpu-read-needs-download",
+                              "cpu", surface, offset, len);
         }
 
         if (write) {
             surface->upload_pending = true;
+            perf_note_surface("upload-pending", "cpu-write", surface, offset,
+                              len);
         }
     }
 
@@ -750,7 +795,8 @@ static void invalidate_overlapping_surfaces(NV2AState *d, SurfaceBinding *surfac
             trace_nv2a_pgraph_surface_evict_overlapping(
                 other_surface->vram_addr, other_surface->width, other_surface->height,
                 other_surface->pitch);
-            pgraph_gl_surface_download_if_dirty(d, other_surface);
+            WITH_DL_REASON("overlap-invalidate",
+                           pgraph_gl_surface_download_if_dirty(d, other_surface));
             pgraph_gl_surface_invalidate(d, other_surface);
         }
     }
@@ -844,7 +890,7 @@ static void surface_evict_old(NV2AState *d)
         int last_used = d->pgraph.frame_time - s->frame_time;
         if (last_used >= surface_age_limit) {
             trace_nv2a_pgraph_surface_evict_reason("old", s->vram_addr);
-            pgraph_gl_surface_download_if_dirty(d, s);
+            WITH_DL_REASON("evict", pgraph_gl_surface_download_if_dirty(d, s));
             pgraph_gl_surface_invalidate(d, s);
         }
     }
@@ -907,8 +953,8 @@ void pgraph_gl_download_surfaces_in_range_if_dirty(PGRAPHState *pg,
 
     QTAILQ_FOREACH (surface, &r->surfaces, entry) {
         if (check_surface_overlaps_range(surface, start, size)) {
-            pgraph_gl_surface_download_if_dirty(
-                container_of(pg, NV2AState, pgraph), surface);
+            WITH_DL_REASON("memory-range", pgraph_gl_surface_download_if_dirty(
+                container_of(pg, NV2AState, pgraph), surface)));
         }
     }
 }
@@ -973,6 +1019,7 @@ static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
     }
 
     int64_t dl_start = get_clock();
+    perf_note_surface("download", dl_reason, surface, 0, surface->size);
 
     trace_nv2a_pgraph_surface_download(
         surface->color ? "COLOR" : "ZETA",
@@ -1083,7 +1130,7 @@ void pgraph_gl_process_pending_downloads(NV2AState *d)
 
     SurfaceBinding *surface;
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
-        surface_download(d, surface, false);
+        WITH_DL_REASON("cpu-access", surface_download(d, surface, false));
     }
 
     qatomic_set(&r->downloads_pending, false);
@@ -1155,6 +1202,12 @@ static void surface_copy_expand(uint8_t *out, uint8_t *in, unsigned int width,
     }
 }
 
+static void perf_note_upload(SurfaceBinding *surface)
+{
+    perf_note_surface("upload", surface->upload_pending ? "pending" : "forced",
+                      surface, 0, surface->size);
+}
+
 void pgraph_gl_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
                                 bool force)
 {
@@ -1163,6 +1216,7 @@ void pgraph_gl_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
     }
 
     nv2a_profile_inc_counter(NV2A_PROF_SURF_UPLOAD);
+    perf_note_upload(surface);
 
     trace_nv2a_pgraph_surface_upload(
                  surface->color ? "COLOR" : "ZETA",
@@ -1493,7 +1547,8 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
                 trace_nv2a_pgraph_surface_evict_reason(
                     "incompatible", found->vram_addr);
                 compare_surfaces(found, &entry);
-                pgraph_gl_surface_download_if_dirty(d, found);
+                WITH_DL_REASON("rebind-incompatible",
+                               pgraph_gl_surface_download_if_dirty(d, found));
                 pgraph_gl_surface_invalidate(d, found);
             }
         }
