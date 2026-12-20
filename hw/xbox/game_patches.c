@@ -56,7 +56,8 @@ static const uint8_t ngb_site_orig[8] = {
 #define CONKER_RESUME_VA     0x0042C84A
 #define CONKER_CAVE_VA       0x00010F00
 #define CONKER_CAVE_LEN      0x62
-#define XBOX_PDE_PHYS_WINDOW 0xC0300800 /* PDE of 0x80000000 */
+#define XBOX_PTE_BASE        0xC0000000
+#define XBOX_PDE_BASE        0xC0300000
 
 static const uint8_t conker_site_orig[7] = {
     0x6A, 0x10,                         /* push 0x10 */
@@ -188,9 +189,57 @@ static void apply_ngb_patch(CPUState *cpu, run_on_cpu_data data)
     }
 }
 
+/*
+ * The stub reads PDEs/PTEs through the self-map. Check that, for pages
+ * across the physical window, the self-map gives the same translation as
+ * the CPU's own page walk.
+ */
+static bool xbox_selfmap_matches(CPUState *cpu)
+{
+    static const uint32_t probes[] = {
+        0x80000000, 0x80010000, 0x81000000, 0x82000000, 0x83900000,
+        0x83FFF000,
+    };
+    for (int i = 0; i < ARRAY_SIZE(probes); i++) {
+        uint32_t va = probes[i], pde = 0, pte = 0, frame;
+        hwaddr pa = cpu_get_phys_page_debug(cpu, va);
+
+        if (!guest_read(cpu, XBOX_PDE_BASE + (va >> 22) * 4, &pde, 4)) {
+            return false;
+        }
+        pde = le32_to_cpu(pde);
+        if (!(pde & 1)) {
+            if (pa != -1) {
+                return false;
+            }
+            continue;
+        }
+        if (pde & 0x80) {
+            frame = (pde & 0xFFC00000) | (va & 0x003FF000);
+        } else {
+            if (!guest_read(cpu, XBOX_PTE_BASE + (va >> 12) * 4, &pte, 4)) {
+                return false;
+            }
+            pte = le32_to_cpu(pte);
+            if (!(pte & 1)) {
+                if (pa != -1) {
+                    return false;
+                }
+                continue;
+            }
+            frame = pte & 0xFFFFF000;
+        }
+        if (pa == -1 || (uint32_t)pa != frame) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void apply_conker_patch(CPUState *cpu)
 {
-    uint32_t cert = 0, title = 0, pde = 0;
+    uint32_t cert = 0, title = 0;
+    static bool warned;
     uint8_t site[7], cave[CONKER_CAVE_LEN], want_site[7], want_cave[CONKER_CAVE_LEN];
     static const uint8_t zero[CONKER_CAVE_LEN];
 
@@ -223,13 +272,12 @@ static void apply_conker_patch(CPUState *cpu)
         return; /* different build of the game, or the cave is in use */
     }
     /* the stub relies on the page table self-map: check it is there */
-    if (!guest_read(cpu, XBOX_PDE_PHYS_WINDOW, &pde, 4)) {
-        return;
-    }
-    pde = le32_to_cpu(pde);
-    if ((pde & 0x81) != 0x81 || (pde & 0xFFC00000) != 0) {
-        fprintf(stderr, "game_patches: Conker: unexpected page tables "
-                "(PDE 0x%08x), not patching\n", pde);
+    if (!xbox_selfmap_matches(cpu)) {
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "game_patches: Conker: page table self-map not "
+                    "as expected, not patching\n");
+        }
         return;
     }
     if (guest_write(cpu, CONKER_CAVE_VA, want_cave, sizeof(want_cave)) &&
