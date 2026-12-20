@@ -270,7 +270,7 @@ void xemu_perf_hist_add(int h, uint32_t key, uint64_t ns); /* nv2a profile.c */
 TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 {
     xemu_tb_gen++;
-    xemu_perf_hist_add(3, (uint32_t)(s.pc >> TARGET_PAGE_BITS), 0);
+    xemu_perf_hist_add(3, (uint32_t)s.pc, 0);
     CPUArchState *env = cpu_env(cpu);
     TranslationBlock *tb, *existing_tb;
     tb_page_addr_t phys_pc, phys_p2;

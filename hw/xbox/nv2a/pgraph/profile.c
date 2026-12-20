@@ -50,7 +50,7 @@ static uint64_t perf_notdirty_prev, perf_tlbreset_prev;
  * 2 = guest pages hit by writes that invalidate translated code,
  * 3 = guest pages of newly translated blocks
  */
-#define PERF_HIST_N 4
+#define PERF_HIST_N 6
 #define PERF_HIST_SLOTS 256
 typedef struct PerfHist {
     QemuSpin lock;
@@ -60,7 +60,8 @@ typedef struct PerfHist {
 } PerfHist;
 static PerfHist perf_hist[PERF_HIST_N];
 static const char *perf_hist_name[PERF_HIST_N] = {
-    "pgraph_w", "pgraph_r", "smc_page", "tbgen_page",
+    "pgraph_w", "pgraph_r", "smc_addr", "tbgen_pc", "nop_param_rtt",
+    "pgraph_w_lockwait",
 };
 
 void xemu_perf_hist_add(int h, uint32_t key, uint64_t ns)

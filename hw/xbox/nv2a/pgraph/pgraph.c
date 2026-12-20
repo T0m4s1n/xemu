@@ -80,6 +80,10 @@ uint64_t pgraph_read(void *opaque, hwaddr addr, unsigned int size)
     return r;
 }
 
+void xemu_perf_hist_add(int h, uint32_t key, uint64_t ns); /* profile.c */
+static int64_t perf_nop_start_ns;
+static uint32_t perf_nop_param;
+
 void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 {
     NV2AState *d = (NV2AState *)opaque;
@@ -87,14 +91,27 @@ void pgraph_write(void *opaque, hwaddr addr, uint64_t val, unsigned int size)
 
     nv2a_reg_log_write(NV_PGRAPH, addr, size, val);
 
+    bool perf = nv2a_perf_enabled();
+    int64_t t0 = perf ? get_clock() : 0;
     qemu_mutex_lock(&d->pfifo.lock); // FIXME: Factor out fifo lock here
+    int64_t t1 = perf ? get_clock() : 0;
     qemu_mutex_lock(&pg->lock);
+    if (perf) {
+        int64_t t2 = get_clock();
+        xemu_perf_hist_add(5, 0x10000 | addr, t1 - t0);
+        xemu_perf_hist_add(5, 0x20000 | addr, t2 - t1);
+    }
 
     switch (addr) {
     case NV_PGRAPH_INTR:
         pg->pending_interrupts &= ~val;
 
         if (!(pg->pending_interrupts & NV_PGRAPH_INTR_ERROR)) {
+            if (pg->waiting_for_nop && perf_nop_start_ns) {
+                xemu_perf_hist_add(4, perf_nop_param,
+                                   get_clock() - perf_nop_start_ns);
+                perf_nop_start_ns = 0;
+            }
             pg->waiting_for_nop = false;
         }
         if (!(pg->pending_interrupts & NV_PGRAPH_INTR_CONTEXT_SWITCH)) {
@@ -930,6 +947,10 @@ DEF_METHOD(NV097, NO_OPERATION)
                  NV_PGRAPH_NSOURCE_NOTIFICATION); /* TODO: check this */
     pg->pending_interrupts |= NV_PGRAPH_INTR_ERROR;
     pg->waiting_for_nop = true;
+    if (nv2a_perf_enabled()) {
+        perf_nop_start_ns = get_clock();
+        perf_nop_param = parameter;
+    }
 
     qemu_mutex_unlock(&pg->lock);
     bql_lock();
