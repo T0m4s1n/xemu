@@ -40,6 +40,62 @@ static const uint8_t ngb_site_orig[8] = {
     0xF3, 0x0F, 0x59, 0xD1, /* mulss xmm2, xmm1 */
 };
 
+/*
+ * Conker: Live & Reloaded (USA). The game checks pointers with
+ * IsBadReadPtr (0x42C843; a 1-byte wrapper at 0x42C911 has ~400 callers),
+ * which touches one byte per page under SEH. It does so for its render
+ * target textures every frame, and in xemu each touch of a GPU-rendered
+ * surface forces a full download and a GPU drain (~25 per frame).
+ * The stub answers the same question from the page tables (self-map at
+ * 0xC0000000) without touching the memory, for single-page ranges in the
+ * physical memory window 0x80000000-0x83FFFFFF; everything else runs the
+ * original code.
+ */
+#define CONKER_TITLE_ID      0x4D530051
+#define CONKER_SITE_VA       0x0042C843
+#define CONKER_RESUME_VA     0x0042C84A
+#define CONKER_CAVE_VA       0x00010F00
+#define CONKER_CAVE_LEN      0x62
+#define XBOX_PDE_PHYS_WINDOW 0xC0300800 /* PDE of 0x80000000 */
+
+static const uint8_t conker_site_orig[7] = {
+    0x6A, 0x10,                         /* push 0x10 */
+    0x68, 0x70, 0x12, 0x56, 0x00,       /* push 0x561270 */
+};
+
+static const uint8_t conker_cave_code[CONKER_CAVE_LEN - 4] = {
+    0x8B, 0x44, 0x24, 0x04,             /* 00 mov eax, [esp+4]  (ptr) */
+    0x8B, 0x4C, 0x24, 0x08,             /* 04 mov ecx, [esp+8]  (size) */
+    0x85, 0xC9,                         /* 08 test ecx, ecx */
+    0x74, 0x4A,                         /* 0A jz orig */
+    0x2D, 0x00, 0x00, 0x00, 0x80,       /* 0C sub eax, 0x80000000 */
+    0x3D, 0x00, 0x00, 0x00, 0x04,       /* 11 cmp eax, 0x04000000 */
+    0x73, 0x3E,                         /* 16 jae orig */
+    0x8D, 0x54, 0x08, 0xFF,             /* 18 lea edx, [eax+ecx-1] */
+    0x3B, 0xD0,                         /* 1C cmp edx, eax */
+    0x72, 0x36,                         /* 1E jb orig */
+    0x33, 0xD0,                         /* 20 xor edx, eax */
+    0xF7, 0xC2, 0x00, 0xF0, 0xFF, 0xFF, /* 22 test edx, 0xFFFFF000 */
+    0x75, 0x2C,                         /* 28 jnz orig (crosses a page) */
+    0x8B, 0xD0,                         /* 2A mov edx, eax */
+    0xC1, 0xEA, 0x16,                   /* 2C shr edx, 22 */
+    0x8B, 0x14, 0x95, 0x00, 0x08, 0x30, 0xC0, /* 2F mov edx, [edx*4+0xC0300800] */
+    0xF6, 0xC2, 0x01,                   /* 36 test dl, 1 (PDE present) */
+    0x74, 0x1B,                         /* 39 jz orig */
+    0xF6, 0xC2, 0x80,                   /* 3B test dl, 0x80 (large page) */
+    0x75, 0x11,                         /* 3E jnz ok */
+    0x8B, 0xD0,                         /* 40 mov edx, eax */
+    0xC1, 0xEA, 0x0C,                   /* 42 shr edx, 12 */
+    0x8B, 0x14, 0x95, 0x00, 0x00, 0x20, 0xC0, /* 45 mov edx, [edx*4+0xC0200000] */
+    0xF6, 0xC2, 0x01,                   /* 4C test dl, 1 (PTE present) */
+    0x74, 0x05,                         /* 4F jz orig */
+    0x33, 0xC0,                         /* 51 ok: xor eax, eax (readable) */
+    0xC2, 0x08, 0x00,                   /* 53 ret 8 */
+    0x6A, 0x10,                         /* 56 orig: push 0x10 */
+    0x68, 0x70, 0x12, 0x56, 0x00,       /* 58 push 0x561270 */
+    0xE9,                               /* 5D jmp CONKER_RESUME_VA */
+};
+
 static QEMUTimer *patch_timer;
 
 static bool guest_read(CPUState *cpu, uint32_t va, void *buf, size_t len)
@@ -132,12 +188,69 @@ static void apply_ngb_patch(CPUState *cpu, run_on_cpu_data data)
     }
 }
 
+static void apply_conker_patch(CPUState *cpu)
+{
+    uint32_t cert = 0, title = 0, pde = 0;
+    uint8_t site[7], cave[CONKER_CAVE_LEN], want_site[7], want_cave[CONKER_CAVE_LEN];
+    static const uint8_t zero[CONKER_CAVE_LEN];
+
+    if (!g_config.game_patches.conker_fast_pointer_check) {
+        return;
+    }
+    if (!guest_read(cpu, XBE_CERT_PTR_VA, &cert, 4) ||
+        cert < 0x10000 || cert >= 0x11000 ||
+        !guest_read(cpu, le32_to_cpu(cert) + 8, &title, 4) ||
+        le32_to_cpu(title) != CONKER_TITLE_ID) {
+        return;
+    }
+    if (!guest_read(cpu, CONKER_SITE_VA, site, sizeof(site)) ||
+        !guest_read(cpu, CONKER_CAVE_VA, cave, sizeof(cave))) {
+        return;
+    }
+
+    memcpy(want_cave, conker_cave_code, sizeof(conker_cave_code));
+    put32(want_cave + sizeof(conker_cave_code),
+          CONKER_RESUME_VA - (CONKER_CAVE_VA + CONKER_CAVE_LEN));
+    want_site[0] = 0xE9;
+    put32(want_site + 1, CONKER_CAVE_VA - (CONKER_SITE_VA + 5));
+    want_site[5] = want_site[6] = 0x90;
+
+    if (!memcmp(site, want_site, sizeof(site))) {
+        return; /* already patched */
+    }
+    if (memcmp(site, conker_site_orig, sizeof(site)) ||
+        memcmp(cave, zero, sizeof(cave))) {
+        return; /* different build of the game, or the cave is in use */
+    }
+    /* the stub relies on the page table self-map: check it is there */
+    if (!guest_read(cpu, XBOX_PDE_PHYS_WINDOW, &pde, 4)) {
+        return;
+    }
+    pde = le32_to_cpu(pde);
+    if ((pde & 0x81) != 0x81 || (pde & 0xFFC00000) != 0) {
+        fprintf(stderr, "game_patches: Conker: unexpected page tables "
+                "(PDE 0x%08x), not patching\n", pde);
+        return;
+    }
+    if (guest_write(cpu, CONKER_CAVE_VA, want_cave, sizeof(want_cave)) &&
+        guest_write(cpu, CONKER_SITE_VA, want_site, sizeof(want_site))) {
+        fprintf(stderr, "game_patches: Conker pointer checks without "
+                "touching GPU surfaces\n");
+    }
+}
+
+static void apply_patches(CPUState *cpu, run_on_cpu_data data)
+{
+    apply_ngb_patch(cpu, data);
+    apply_conker_patch(cpu);
+}
+
 static void patch_timer_cb(void *opaque)
 {
     CPUState *cpu = first_cpu;
 
     if (cpu) {
-        async_safe_run_on_cpu(cpu, apply_ngb_patch, RUN_ON_CPU_NULL);
+        async_safe_run_on_cpu(cpu, apply_patches, RUN_ON_CPU_NULL);
     }
     timer_mod(patch_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
 }

@@ -399,3 +399,9 @@ game_patches:
   ngb_damage_percent:
     type: integer
     default: 100
+  # Conker: Live & Reloaded (USA): answer the game's IsBadReadPtr pointer
+  # checks from the page tables instead of touching the memory, so they do
+  # not force GPU surface downloads (same result as the original routine)
+  conker_fast_pointer_check:
+    type: bool
+    default: true
