@@ -1040,6 +1040,8 @@ static bool check_surfaces_overlap(const SurfaceBinding *surface,
                                         other_surface->size);
 }
 
+static void surf_trace(NV2AState *d, const char *what, const SurfaceBinding *s);
+
 static void invalidate_overlapping_surfaces(NV2AState *d, SurfaceBinding *surface)
 {
     PGRAPHState *pg = &d->pgraph;
@@ -1051,11 +1053,50 @@ static void invalidate_overlapping_surfaces(NV2AState *d, SurfaceBinding *surfac
             trace_nv2a_pgraph_surface_evict_overlapping(
                 other_surface->vram_addr, other_surface->width, other_surface->height,
                 other_surface->pitch);
+            surf_trace(d, "overlap", other_surface);
             WITH_DL_REASON("overlap-invalidate",
                            pgraph_gl_surface_download_if_dirty(d, other_surface));
             pgraph_gl_surface_invalidate(d, other_surface);
         }
     }
+}
+
+/* XEMU_PERF_SURF_TRACE=1: log every surface creation and eviction */
+static bool surf_trace_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("XEMU_PERF_SURF_TRACE");
+        on = e && *e && *e != '0';
+    }
+    return on;
+}
+
+static void surf_trace(NV2AState *d, const char *what, const SurfaceBinding *s)
+{
+    if (!surf_trace_enabled()) {
+        return;
+    }
+    fprintf(stderr, "surftrace %s frame=%u addr=0x%" HWADDR_PRIx
+            " %s %ux%u fmt=0x%x swz=%d dirty=%d last=%u\n", what,
+            d->pgraph.frame_time, s->vram_addr, s->color ? "color" : "zeta",
+            s->width, s->height,
+            s->color ? s->shape.color_format : s->shape.zeta_format,
+            s->swizzle, s->draw_dirty, s->frame_time);
+}
+
+/* XEMU_SURF_AGE: frames without use before a surface is evicted */
+static int surface_age_limit_frames(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("XEMU_SURF_AGE");
+        v = e ? atoi(e) : 5;
+        if (v < 1) {
+            v = 5;
+        }
+    }
+    return v;
 }
 
 static SurfaceBinding *surface_put(NV2AState *d, hwaddr addr,
@@ -1075,6 +1116,7 @@ static SurfaceBinding *surface_put(NV2AState *d, hwaddr addr,
     register_cpu_access_callback(d, surface_out);
 
     QTAILQ_INSERT_TAIL(&r->surfaces, surface_out, entry);
+    surf_trace(d, "create", surface_out);
 
     return surface_out;
 }
@@ -1139,13 +1181,14 @@ static void surface_evict_old(NV2AState *d)
     PGRAPHState *pg = &d->pgraph;
     PGRAPHGLState *r = pg->gl_renderer_state;
 
-    const int surface_age_limit = 5;
+    const int surface_age_limit = surface_age_limit_frames();
 
     SurfaceBinding *s, *next;
     QTAILQ_FOREACH_SAFE(s, &r->surfaces, entry, next) {
         int last_used = d->pgraph.frame_time - s->frame_time;
         if (last_used >= surface_age_limit) {
             trace_nv2a_pgraph_surface_evict_reason("old", s->vram_addr);
+            surf_trace(d, "evict", s);
             WITH_DL_REASON("evict", pgraph_gl_surface_download_if_dirty(d, s));
             pgraph_gl_surface_invalidate(d, s);
         }
