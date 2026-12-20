@@ -35,6 +35,37 @@ static const int *zeta_color_lanes(unsigned int texture_fmt);
  */
 static const char *dl_reason = "other";
 
+/*
+ * XEMU_PERF_LOG: guest state at a CPU access that needs GPU data, to find
+ * the game code responsible (eip may point at the start of the translated
+ * block; return addresses on the stack identify the callers).
+ */
+static void perf_note_guest_pc(const char *what, const SurfaceBinding *sf,
+                               hwaddr off, hwaddr len)
+{
+    static int count;
+    if (!nv2a_perf_enabled() || !current_cpu || count >= 600) {
+        return;
+    }
+    count++;
+    CPUX86State *env = &X86_CPU(current_cpu)->env;
+    uint32_t st[16] = { 0 };
+    cpu_memory_rw_debug(current_cpu, env->regs[R_ESP], st, sizeof(st), false);
+    fprintf(stderr,
+            "perf: guest-pc %s addr=0x%" HWADDR_PRIx " %ux%u swz=%d off=0x%"
+            HWADDR_PRIx " len=%u eip=%08x esp=%08x eax=%08x ebx=%08x ecx=%08x "
+            "edx=%08x esi=%08x edi=%08x ebp=%08x stack=",
+            what, sf->vram_addr, sf->width, sf->height, sf->swizzle, off,
+            (unsigned)len, (uint32_t)env->eip, (uint32_t)env->regs[R_ESP],
+            (uint32_t)env->regs[R_EAX], (uint32_t)env->regs[R_EBX],
+            (uint32_t)env->regs[R_ECX], (uint32_t)env->regs[R_EDX],
+            (uint32_t)env->regs[R_ESI], (uint32_t)env->regs[R_EDI],
+            (uint32_t)env->regs[R_EBP]);
+    for (int i = 0; i < 16; i++) {
+        fprintf(stderr, "%08x%c", st[i], i == 15 ? '\n' : ' ');
+    }
+}
+
 static void perf_note_surface(const char *what, const char *reason,
                               const SurfaceBinding *sf, hwaddr off,
                               hwaddr len)
@@ -939,6 +970,10 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr, hwaddr addr,
             trace_nv2a_pgraph_surface_cpu_write(surface->vram_addr, offset);
         } else {
             trace_nv2a_pgraph_surface_cpu_read(surface->vram_addr, offset);
+        }
+
+        if (surface->draw_dirty) {
+            perf_note_guest_pc(write ? "write" : "read", surface, offset, len);
         }
 
         if (handle_partial_access(surface, offset, len, write,

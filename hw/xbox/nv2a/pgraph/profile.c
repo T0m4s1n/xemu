@@ -38,6 +38,9 @@ static uint32_t perf_mmio_count[NV_NUM_BLOCKS][2];
 static int64_t perf_mmio_ns[NV_NUM_BLOCKS][2];
 extern uint64_t xemu_notdirty_writes, xemu_tlb_reset_dirty_calls; /* cputlb.c */
 extern uint64_t xemu_tlb_range_flushes, xemu_tlb_full_flushes;
+extern uint64_t xemu_tb_lookups, xemu_tb_jc_miss, xemu_tb_notfound; /* cpu-exec.c */
+extern uint64_t xemu_tb_gen; /* translate-all.c */
+static uint64_t perf_tcg_prev[4];
 static uint64_t perf_tlbrange_prev, perf_tlbfull_prev;
 static uint64_t perf_notdirty_prev, perf_tlbreset_prev;
 
@@ -130,6 +133,14 @@ void nv2a_perf_vblank(void)
                      tff - perf_tlbfull_prev, trf - perf_tlbrange_prev);
     perf_tlbfull_prev = tff;
     perf_tlbrange_prev = trf;
+
+    uint64_t tcg_now[4] = { xemu_tb_lookups, xemu_tb_jc_miss,
+                            xemu_tb_notfound, xemu_tb_gen };
+    fprintf(stderr, "perf: tcg tb_lookups=%" PRIu64 " jc_miss=%" PRIu64
+            " notfound=%" PRIu64 " tb_gen=%" PRIu64 "\n",
+            tcg_now[0] - perf_tcg_prev[0], tcg_now[1] - perf_tcg_prev[1],
+            tcg_now[2] - perf_tcg_prev[2], tcg_now[3] - perf_tcg_prev[3]);
+    memcpy(perf_tcg_prev, tcg_now, sizeof(tcg_now));
     perf_notdirty_prev = nd;
     perf_tlbreset_prev = tr;
     for (int b = 0; b < NV_NUM_BLOCKS && n < (int)sizeof(mmio) - 64; b++) {

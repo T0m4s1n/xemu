@@ -246,12 +246,16 @@ TranslationBlock *inv_tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
  *
  * Returns: an existing translation block or NULL.
  */
+/* xemu: counters for XEMU_PERF_LOG (single vCPU, plain increments) */
+uint64_t xemu_tb_lookups, xemu_tb_jc_miss, xemu_tb_notfound;
+
 static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
     TranslationBlock *tb;
     CPUJumpCache *jc;
     uint32_t hash;
 
+    xemu_tb_lookups++;
     /* we should never be trying to look up an INVALID tb */
     tcg_debug_assert(!(s.cflags & CF_INVALID));
 
@@ -267,8 +271,10 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
         goto hit;
     }
 
+    xemu_tb_jc_miss++;
     tb = tb_htable_lookup(cpu, s);
     if (tb == NULL) {
+        xemu_tb_notfound++;
         return NULL;
     }
 
