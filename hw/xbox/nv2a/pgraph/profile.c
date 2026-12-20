@@ -44,6 +44,83 @@ static uint64_t perf_tcg_prev[4];
 static uint64_t perf_tlbrange_prev, perf_tlbfull_prev;
 static uint64_t perf_notdirty_prev, perf_tlbreset_prev;
 
+/*
+ * XEMU_PERF_LOG histograms (top keys per second):
+ * 0 = PGRAPH register writes, 1 = PGRAPH register reads,
+ * 2 = guest pages hit by writes that invalidate translated code,
+ * 3 = guest pages of newly translated blocks
+ */
+#define PERF_HIST_N 4
+#define PERF_HIST_SLOTS 256
+typedef struct PerfHist {
+    QemuSpin lock;
+    uint32_t key[PERF_HIST_SLOTS];
+    uint32_t count[PERF_HIST_SLOTS];
+    uint64_t ns[PERF_HIST_SLOTS];
+} PerfHist;
+static PerfHist perf_hist[PERF_HIST_N];
+static const char *perf_hist_name[PERF_HIST_N] = {
+    "pgraph_w", "pgraph_r", "smc_page", "tbgen_page",
+};
+
+void xemu_perf_hist_add(int h, uint32_t key, uint64_t ns)
+{
+    if (perf_enabled != 1 || h < 0 || h >= PERF_HIST_N) {
+        return;
+    }
+    PerfHist *p = &perf_hist[h];
+    uint32_t k = key + 1;
+    unsigned int i = (k * 2654435761u) % PERF_HIST_SLOTS;
+    qemu_spin_lock(&p->lock);
+    for (unsigned int n = 0; n < PERF_HIST_SLOTS; n++) {
+        if (p->key[i] == k || p->key[i] == 0) {
+            p->key[i] = k;
+            p->count[i]++;
+            p->ns[i] += ns;
+            break;
+        }
+        i = (i + 1) % PERF_HIST_SLOTS;
+    }
+    qemu_spin_unlock(&p->lock);
+}
+
+static void perf_hist_print(void)
+{
+    for (int h = 0; h < PERF_HIST_N; h++) {
+        PerfHist *p = &perf_hist[h], snap;
+        qemu_spin_lock(&p->lock);
+        memcpy(snap.key, p->key, sizeof(snap.key));
+        memcpy(snap.count, p->count, sizeof(snap.count));
+        memcpy(snap.ns, p->ns, sizeof(snap.ns));
+        memset(p->key, 0, sizeof(p->key));
+        memset(p->count, 0, sizeof(p->count));
+        memset(p->ns, 0, sizeof(p->ns));
+        qemu_spin_unlock(&p->lock);
+
+        char line[512];
+        int n = snprintf(line, sizeof(line), "perf: hist %s:", perf_hist_name[h]);
+        for (int top = 0; top < 8; top++) {
+            int best = -1;
+            for (int i = 0; i < PERF_HIST_SLOTS; i++) {
+                if (snap.key[i] && (best < 0 || snap.count[i] > snap.count[best])) {
+                    best = i;
+                }
+            }
+            if (best < 0) {
+                break;
+            }
+            n += snprintf(line + n, sizeof(line) - n, " %x=%u/%.1fms",
+                          snap.key[best] - 1, snap.count[best],
+                          snap.ns[best] / 1e6);
+            snap.key[best] = 0;
+            if (n >= (int)sizeof(line) - 40) {
+                break;
+            }
+        }
+        fprintf(stderr, "%s\n", line);
+    }
+}
+
 void nv2a_perf_mmio(int block, bool write, int64_t ns)
 {
     qatomic_inc(&perf_mmio_count[block][write]);
@@ -141,6 +218,7 @@ void nv2a_perf_vblank(void)
             tcg_now[0] - perf_tcg_prev[0], tcg_now[1] - perf_tcg_prev[1],
             tcg_now[2] - perf_tcg_prev[2], tcg_now[3] - perf_tcg_prev[3]);
     memcpy(perf_tcg_prev, tcg_now, sizeof(tcg_now));
+    perf_hist_print();
     perf_notdirty_prev = nd;
     perf_tlbreset_prev = tr;
     for (int b = 0; b < NV_NUM_BLOCKS && n < (int)sizeof(mmio) - 64; b++) {

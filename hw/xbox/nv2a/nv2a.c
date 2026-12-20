@@ -151,12 +151,18 @@ typedef struct PerfBlockCtx {
 static PerfBlockCtx perf_block_ctx[NV_NUM_BLOCKS];
 static MemoryRegionOps perf_block_ops[NV_NUM_BLOCKS];
 
+void xemu_perf_hist_add(int h, uint32_t key, uint64_t ns); /* profile.c */
+
 static uint64_t perf_block_read(void *opaque, hwaddr addr, unsigned size)
 {
     PerfBlockCtx *c = opaque;
     int64_t t = get_clock();
     uint64_t v = blocktable[c->idx].ops.read(c->d, addr, size);
-    nv2a_perf_mmio(c->idx, false, get_clock() - t);
+    int64_t ns = get_clock() - t;
+    nv2a_perf_mmio(c->idx, false, ns);
+    if (c->idx == NV_PGRAPH) {
+        xemu_perf_hist_add(1, addr, ns);
+    }
     return v;
 }
 
@@ -166,7 +172,11 @@ static void perf_block_write(void *opaque, hwaddr addr, uint64_t val,
     PerfBlockCtx *c = opaque;
     int64_t t = get_clock();
     blocktable[c->idx].ops.write(c->d, addr, val, size);
-    nv2a_perf_mmio(c->idx, true, get_clock() - t);
+    int64_t ns = get_clock() - t;
+    nv2a_perf_mmio(c->idx, true, ns);
+    if (c->idx == NV_PGRAPH) {
+        xemu_perf_hist_add(0, addr, ns);
+    }
 }
 
 static int nv2a_get_bpp(VGACommonState *s)

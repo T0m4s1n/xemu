@@ -886,6 +886,7 @@ void tlb_unprotect_code(ram_addr_t ram_addr)
  * Called with tlb_c.lock held.
  */
 /* xemu: counters for XEMU_PERF_LOG */
+void xemu_perf_hist_add(int h, uint32_t key, uint64_t ns); /* nv2a profile.c */
 uint64_t xemu_notdirty_writes;
 uint64_t xemu_tlb_reset_dirty_calls;
 
@@ -1404,6 +1405,7 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
 
     if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
+        xemu_perf_hist_add(2, (uint32_t)(mem_vaddr >> TARGET_PAGE_BITS), 0);
         tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
     }
 
