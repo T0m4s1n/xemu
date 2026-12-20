@@ -1049,6 +1049,10 @@ static void invalidate_overlapping_surfaces(NV2AState *d, SurfaceBinding *surfac
 
     SurfaceBinding *other_surface, *next_surface;
     QTAILQ_FOREACH_SAFE(other_surface, &r->surfaces, entry, next_surface) {
+        if (other_surface->parked && !other_surface->color &&
+            !surface->color && other_surface->vram_addr == surface->vram_addr) {
+            continue; /* depth alias of the surface being created */
+        }
         if (check_surfaces_overlap(surface, other_surface)) {
             trace_nv2a_pgraph_surface_evict_overlapping(
                 other_surface->vram_addr, other_surface->width, other_surface->height,
@@ -1128,11 +1132,22 @@ SurfaceBinding *pgraph_gl_surface_get(NV2AState *d, hwaddr addr)
 
     SurfaceBinding *surface;
     QTAILQ_FOREACH (surface, &r->surfaces, entry) {
-        if (surface->vram_addr == addr) {
+        if (surface->vram_addr == addr && !surface->parked) {
             return surface;
         }
     }
 
+    return NULL;
+}
+
+static SurfaceBinding *parked_zeta_at(PGRAPHGLState *r, hwaddr addr)
+{
+    SurfaceBinding *surface;
+    QTAILQ_FOREACH (surface, &r->surfaces, entry) {
+        if (surface->parked && surface->vram_addr == addr) {
+            return surface;
+        }
+    }
     return NULL;
 }
 
@@ -1144,7 +1159,7 @@ SurfaceBinding *pgraph_gl_surface_get_within(NV2AState *d, hwaddr addr)
     SurfaceBinding *surface;
     QTAILQ_FOREACH (surface, &r->surfaces, entry) {
         if (addr >= surface->vram_addr &&
-            addr < (surface->vram_addr + surface->size)) {
+            addr < (surface->vram_addr + surface->size) && !surface->parked) {
             return surface;
         }
     }
@@ -1844,7 +1859,38 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
                                  (found->height == r->color_binding->height);
             }
 
-            if (is_compatible) {
+            if (!is_compatible && !color && g_config.perf.gl_zeta_alias &&
+                found != r->color_binding) {
+                SurfaceBinding *alias = parked_zeta_at(r, entry.vram_addr);
+                bool alias_ok =
+                    alias && alias->swizzle == entry.swizzle &&
+                    check_surface_compatibility(alias, &entry, true) &&
+                    (!r->color_binding ||
+                     (alias->width == r->color_binding->width &&
+                      alias->height == r->color_binding->height));
+                if (alias && !alias_ok) {
+                    /* keep at most one parked depth surface per address */
+                    alias->parked = false;
+                    WITH_DL_REASON("alias-replace",
+                                   pgraph_gl_surface_download_if_dirty(d, alias));
+                    pgraph_gl_surface_invalidate(d, alias);
+                    alias = NULL;
+                }
+                found->parked = true;
+                surf_trace(d, "park", found);
+                if (alias_ok) {
+                    alias->parked = false;
+                    surf_trace(d, "unpark", alias);
+                    found = alias;
+                    is_compatible = true;
+                } else {
+                    found = NULL; /* create the other alias below */
+                }
+            }
+
+            if (!found) {
+                /* previous depth surface parked, a new one is created */
+            } else if (is_compatible) {
                 /* FIXME: Refactor */
                 pg->surface_binding_dim.width = found->width;
                 pg->surface_binding_dim.clip_x = found->shape.clip_x;

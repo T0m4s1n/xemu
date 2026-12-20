@@ -61,6 +61,9 @@ typedef struct SurfaceBinding {
     bool draw_dirty;
     bool download_pending;
     bool upload_pending;
+    /* perf.gl_zeta_alias: depth surface kept alive while another depth
+     * surface at the same address is in use; skipped by address lookups */
+    bool parked;
 
     /* perf.gl_partial_cpu_access: exact byte ranges (relative to vram_addr)
      * written by the CPU that still need to reach the GL texture, rows the

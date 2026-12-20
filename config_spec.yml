@@ -393,6 +393,14 @@ perf:
   targeted_tlb_flush:
     type: bool
     default: true
+  # OpenGL: when a game rebinds its depth buffer address with a different
+  # size or layout (e.g. a 32x32 swizzled pass that reuses the corner of the
+  # 640x480 depth buffer), keep the previous depth surface parked on the GPU
+  # and switch back to it, instead of downloading, destroying and re-uploading
+  # it on every switch. The overlapping bytes are not shared between the two.
+  gl_zeta_alias:
+    type: bool
+    default: true
 
 game_patches:
   # Ninja Gaiden Black (USA): damage dealt to enemies, in percent (100 = off)
