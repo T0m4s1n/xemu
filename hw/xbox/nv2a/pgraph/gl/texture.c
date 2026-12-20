@@ -298,7 +298,8 @@ void pgraph_gl_bind_textures(NV2AState *d)
             surf_to_tex = pgraph_gl_check_surface_to_texture_compatibility(
                     surface, &state);
 
-            if (surf_to_tex && surface->upload_pending) {
+            if (surf_to_tex &&
+                (surface->upload_pending || surface->partial_up_count)) {
                 pgraph_gl_upload_surface_data(d, surface, false);
             }
         }

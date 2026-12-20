@@ -382,6 +382,11 @@ perf:
   gl_zeta_to_texture:
     type: bool
     default: true
+  # OpenGL: small CPU reads/writes of GPU-rendered surfaces transfer only the
+  # touched pixels instead of downloading and re-uploading the whole surface
+  gl_partial_cpu_access:
+    type: bool
+    default: true
 
 game_patches:
   # Ninja Gaiden Black (USA): damage dealt to enemies, in percent (100 = off)

@@ -486,7 +486,8 @@ int pgraph_gl_get_framebuffer_surface(NV2AState *d)
         r->display_height == surface->height &&
         r->display_draw_time == surface->draw_time &&
         r->display_frame_time == pg->frame_time && !surface->draw_dirty &&
-        !surface->upload_pending && !qatomic_read(&pg->sync_pending)) {
+        !surface->upload_pending && !surface->partial_up_count &&
+        !qatomic_read(&pg->sync_pending)) {
         qemu_mutex_unlock(&d->pfifo.lock);
         return r->gl_display_buffer;
     }

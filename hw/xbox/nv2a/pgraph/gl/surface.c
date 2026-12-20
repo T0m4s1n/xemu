@@ -70,6 +70,134 @@ static void perf_note_surface(const char *what, const char *reason,
          dl_reason = prev_; } while (0)
 
 static void surface_download(NV2AState *d, SurfaceBinding *surface, bool force);
+static void bind_current_surface(NV2AState *d);
+static void surface_copy_shrink_row(uint8_t *out, uint8_t *in,
+                                    unsigned int width,
+                                    unsigned int bytes_per_pixel,
+                                    unsigned int factor);
+
+static void surface_upload_partial(NV2AState *d, SurfaceBinding *surface)
+{
+    PGRAPHState *pg = &d->pgraph;
+    unsigned int sf = pg->surface_scale_factor;
+    unsigned int bpp = surface->fmt.bytes_per_pixel;
+    uint8_t *base = d->vram_ptr + surface->vram_addr;
+
+    GLint last_texture_binding, prev_unpack_alignment, prev_row_length;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &last_texture_binding);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack_alignment);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_length);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glBindTexture(GL_TEXTURE_2D, surface->gl_buffer);
+
+    for (unsigned int i = 0; i < surface->partial_up_count; i++) {
+        hwaddr start = surface->partial_up[i][0], end = surface->partial_up[i][1];
+        for (unsigned int y = start / surface->pitch;
+             y <= (end - 1) / surface->pitch && y < surface->height; y++) {
+            hwaddr row = (hwaddr)y * surface->pitch;
+            hwaddr rs = MAX(start, row), re = MIN(end, row + surface->pitch);
+            unsigned int x0 = (rs - row) / bpp;
+            unsigned int x1 = MIN((re - row + bpp - 1) / bpp, surface->width);
+            if (x0 >= x1) {
+                continue;
+            }
+            unsigned int w = x1 - x0;
+            uint8_t *src = base + row + (hwaddr)x0 * bpp;
+            if (sf == 1) {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, x0, y, w, 1,
+                                surface->fmt.gl_format, surface->fmt.gl_type,
+                                src);
+            } else {
+                uint8_t *buf = g_malloc((size_t)w * sf * sf * bpp);
+                for (unsigned int yy = 0; yy < sf; yy++) {
+                    uint8_t *out = buf + (size_t)yy * w * sf * bpp;
+                    for (unsigned int x = 0; x < w; x++) {
+                        for (unsigned int xx = 0; xx < sf; xx++) {
+                            memcpy(out, src + (size_t)x * bpp, bpp);
+                            out += bpp;
+                        }
+                    }
+                }
+                glTexSubImage2D(GL_TEXTURE_2D, 0, x0 * sf, y * sf, w * sf, sf,
+                                surface->fmt.gl_format, surface->fmt.gl_type,
+                                buf);
+                g_free(buf);
+            }
+        }
+    }
+    surface->partial_up_count = 0;
+
+    glBindTexture(GL_TEXTURE_2D, last_texture_binding);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack_alignment);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_length);
+}
+
+static void surface_download_partial(NV2AState *d, SurfaceBinding *surface)
+{
+    PGRAPHState *pg = &d->pgraph;
+    unsigned int sf = pg->surface_scale_factor;
+    unsigned int bpp = surface->fmt.bytes_per_pixel;
+
+    surface->partial_dl_pending = false;
+    if (surface->partial_up_count) {
+        surface_upload_partial(d, surface);
+    }
+
+    hwaddr start = surface->partial_dl_start;
+    hwaddr end = MIN(surface->partial_dl_end, (hwaddr)surface->size);
+    if (start >= end) {
+        return;
+    }
+    unsigned int y0 = start / surface->pitch;
+    unsigned int y1 = MIN((end - 1) / surface->pitch, surface->height - 1);
+
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           0, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
+                           0, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                           GL_TEXTURE_2D, 0, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, surface->fmt.gl_attachment,
+                           GL_TEXTURE_2D, surface->gl_buffer, 0);
+
+    GLint rl, pa;
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &rl);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &pa);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+
+    uint8_t *tmp = sf > 1 ? g_malloc((size_t)surface->width * sf * bpp) : NULL;
+    for (unsigned int y = y0; y <= y1; y++) {
+        uint8_t *dst = d->vram_ptr + surface->vram_addr +
+                       (hwaddr)y * surface->pitch;
+        if (sf == 1) {
+            glReadPixels(0, y, surface->width, 1, surface->fmt.gl_format,
+                         surface->fmt.gl_type, dst);
+        } else {
+            glReadPixels(0, y * sf, surface->width * sf, 1,
+                         surface->fmt.gl_format, surface->fmt.gl_type, tmp);
+            surface_copy_shrink_row(dst, tmp, surface->width, bpp, sf);
+        }
+    }
+    g_free(tmp);
+
+    glPixelStorei(GL_PACK_ROW_LENGTH, rl);
+    glPixelStorei(GL_PACK_ALIGNMENT, pa);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, surface->fmt.gl_attachment,
+                           GL_TEXTURE_2D, 0, 0);
+    bind_current_surface(d);
+
+    hwaddr dirty_start = surface->vram_addr + (hwaddr)y0 * surface->pitch;
+    hwaddr dirty_len = (hwaddr)(y1 - y0 + 1) * surface->pitch;
+    memory_region_set_client_dirty(d->vram, dirty_start, dirty_len,
+                                   DIRTY_MEMORY_VGA);
+    memory_region_set_client_dirty(d->vram, dirty_start, dirty_len,
+                                   DIRTY_MEMORY_NV2A_TEX);
+    memory_region_set_client_dirty(d->vram, dirty_start, dirty_len,
+                                   DIRTY_MEMORY_NV2A);
+}
+
 static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
                                        bool swizzle, bool flip, bool downscale,
                                        uint8_t *pixels);
@@ -148,6 +276,9 @@ void pgraph_gl_set_surface_dirty(PGRAPHState *pg, bool color, bool zeta)
 
     if (r->color_binding) {
         r->color_binding->draw_dirty |= color;
+        if (color) {
+            r->color_binding->partial_ops = 0;
+        }
         r->color_binding->frame_time = pg->frame_time;
         r->color_binding->cleared = false;
 
@@ -155,6 +286,9 @@ void pgraph_gl_set_surface_dirty(PGRAPHState *pg, bool color, bool zeta)
 
     if (r->zeta_binding) {
         r->zeta_binding->draw_dirty |= zeta;
+        if (zeta) {
+            r->zeta_binding->partial_ops = 0;
+        }
         r->zeta_binding->frame_time = pg->frame_time;
         r->zeta_binding->cleared = false;
 
@@ -702,6 +836,88 @@ static bool check_surface_overlaps_range(const SurfaceBinding *surface,
     return !(surface->vram_addr >= range_end || range_start >= surface_end);
 }
 
+static bool partial_access_allowed(const SurfaceBinding *surface, hwaddr len)
+{
+    return g_config.perf.gl_partial_cpu_access && !surface->swizzle &&
+           len <= 16 && surface->partial_ops < 32 && surface->width &&
+           surface->height;
+}
+
+static void partial_dl_add(SurfaceBinding *surface, hwaddr start, hwaddr end)
+{
+    if (!surface->partial_dl_pending) {
+        surface->partial_dl_start = start;
+        surface->partial_dl_end = end;
+        surface->partial_dl_pending = true;
+    } else {
+        surface->partial_dl_start = MIN(surface->partial_dl_start, start);
+        surface->partial_dl_end = MAX(surface->partial_dl_end, end);
+    }
+}
+
+/* false when the range list is full (caller falls back to a full upload) */
+static bool partial_up_add(SurfaceBinding *surface, hwaddr start, hwaddr end)
+{
+    for (unsigned int i = 0; i < surface->partial_up_count; i++) {
+        if (start <= surface->partial_up[i][1] &&
+            end >= surface->partial_up[i][0]) {
+            surface->partial_up[i][0] = MIN(surface->partial_up[i][0], start);
+            surface->partial_up[i][1] = MAX(surface->partial_up[i][1], end);
+            return true;
+        }
+    }
+    if (surface->partial_up_count >= SURFACE_PARTIAL_MAX) {
+        return false;
+    }
+    surface->partial_up[surface->partial_up_count][0] = start;
+    surface->partial_up[surface->partial_up_count][1] = end;
+    surface->partial_up_count++;
+    return true;
+}
+
+/*
+ * Small CPU access to a surface: transfer only the touched pixels. Returns
+ * false if the access must take the full download/upload path.
+ */
+static bool handle_partial_access(SurfaceBinding *surface, hwaddr offset,
+                                  hwaddr len, bool write,
+                                  bool *wait_for_downloads)
+{
+    if (!partial_access_allowed(surface, len) || surface->upload_pending) {
+        return false;
+    }
+    unsigned int bpp = surface->fmt.bytes_per_pixel;
+    /* whole pixels covering the access */
+    hwaddr start = offset - offset % bpp;
+    hwaddr end = offset + len;
+    end += (bpp - end % bpp) % bpp;
+    if (end > surface->size) {
+        return false;
+    }
+
+    if (write) {
+        bool whole_pixels = start == offset && end == offset + len;
+        if (surface->draw_dirty && !whole_pixels) {
+            /* bring the rest of those pixels into RAM before the write */
+            partial_dl_add(surface, start, end);
+            *wait_for_downloads = true;
+        }
+        if (!partial_up_add(surface, start, end)) {
+            return false;
+        }
+    } else {
+        if (!surface->draw_dirty) {
+            return true; /* RAM already holds the data */
+        }
+        partial_dl_add(surface, start, end);
+        *wait_for_downloads = true;
+    }
+    surface->partial_ops++;
+    perf_note_surface(write ? "partial-write" : "partial-read", "cpu",
+                      surface, offset, len);
+    return true;
+}
+
 static void surface_access_callback(void *opaque, MemoryRegion *mr, hwaddr addr,
                                     hwaddr len, bool write)
 {
@@ -723,6 +939,11 @@ static void surface_access_callback(void *opaque, MemoryRegion *mr, hwaddr addr,
             trace_nv2a_pgraph_surface_cpu_write(surface->vram_addr, offset);
         } else {
             trace_nv2a_pgraph_surface_cpu_read(surface->vram_addr, offset);
+        }
+
+        if (handle_partial_access(surface, offset, len, write,
+                                  &wait_for_downloads)) {
+            continue;
         }
 
         if (surface->draw_dirty) {
@@ -1021,6 +1242,10 @@ static void surface_download_to_buffer(NV2AState *d, SurfaceBinding *surface,
     int64_t dl_start = get_clock();
     perf_note_surface("download", dl_reason, surface, 0, surface->size);
 
+    if (surface->partial_up_count) {
+        surface_upload_partial(d, surface);
+    }
+
     trace_nv2a_pgraph_surface_download(
         surface->color ? "COLOR" : "ZETA",
         surface->swizzle ? "sz" : "lin", surface->vram_addr,
@@ -1130,6 +1355,10 @@ void pgraph_gl_process_pending_downloads(NV2AState *d)
 
     SurfaceBinding *surface;
     QTAILQ_FOREACH(surface, &r->surfaces, entry) {
+        if (surface->partial_dl_pending && !surface->download_pending) {
+            surface_download_partial(d, surface);
+        }
+        surface->partial_dl_pending = false;
         WITH_DL_REASON("cpu-access", surface_download(d, surface, false));
     }
 
@@ -1212,11 +1441,15 @@ void pgraph_gl_upload_surface_data(NV2AState *d, SurfaceBinding *surface,
                                 bool force)
 {
     if (!(surface->upload_pending || force)) {
+        if (surface->partial_up_count) {
+            surface_upload_partial(d, surface);
+        }
         return;
     }
 
     nv2a_profile_inc_counter(NV2A_PROF_SURF_UPLOAD);
     perf_note_upload(surface);
+    surface->partial_up_count = 0;
 
     trace_nv2a_pgraph_surface_upload(
                  surface->color ? "COLOR" : "ZETA",
@@ -1448,6 +1681,7 @@ static void update_surface_part(NV2AState *d, bool upload, bool color)
     PGRAPHGLState *r = pg->gl_renderer_state;
 
     SurfaceBinding entry;
+    memset(&entry, 0, sizeof(entry));
     populate_surface_binding_entry(d, color, &entry);
 
     Surface *surface = color ? &pg->surface_color : &pg->surface_zeta;

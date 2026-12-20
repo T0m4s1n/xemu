@@ -62,6 +62,16 @@ typedef struct SurfaceBinding {
     bool download_pending;
     bool upload_pending;
 
+    /* perf.gl_partial_cpu_access: exact byte ranges (relative to vram_addr)
+     * written by the CPU that still need to reach the GL texture, rows the
+     * CPU wants to read back, and small accesses since the last draw. */
+#define SURFACE_PARTIAL_MAX 8
+    unsigned int partial_up_count;
+    hwaddr partial_up[SURFACE_PARTIAL_MAX][2];
+    bool partial_dl_pending;
+    hwaddr partial_dl_start, partial_dl_end;
+    unsigned int partial_ops;
+
     GLuint gl_buffer;
     SurfaceFormatInfo fmt;
 } SurfaceBinding;
