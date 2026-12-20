@@ -175,6 +175,13 @@ typedef struct PGRAPHGLState {
     /* read framebuffer for GPU depth-surface-to-texture copies */
     GLuint zeta_read_fbo;
 
+    /* depth surface reinterpreted as an 8888 color texture, on the GPU */
+    struct {
+        GLuint prog;
+        GLint depth_loc, stencil_loc, mode_loc, lane_loc;
+        bool stencil_texturing;
+    } z2c;
+
     /* what gl_display_buffer currently shows, to skip redundant syncs */
     bool display_valid;
     const void *display_surface;
