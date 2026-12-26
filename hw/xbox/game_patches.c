@@ -106,23 +106,29 @@ static const uint8_t conker_cave_code[CONKER_CAVE_LEN - 4] = {
  * damage of any Kitetsu held by the player is raised to that of the True
  * Dragon Sword where the game copies it on equip (0x1537E8).
  *
- * Item data (loaded from disc, found through the game's own pointers):
- *  - resources: 5 u16 file numbers {actions, model, ...} per item variant
+ * The game reloads its item tables from disc with every save, so the file
+ * numbers {actions, model, -, sheath, motion} of the second Kitetsu are
+ * returned by a hook in the lookup function (0x1732B0) instead of being
+ * written to the table. The menu data is only cosmetic and is rewritten by
+ * the timer when it is back to its original bytes:
  *  - descriptor: +0x1D..+0x2B levels, +0x22 next item in the upgrade chain
  *  - names: 12-byte entries {u16 id, u16 kind, char *en, char *jp}
  */
-#define NGB_RES_PTR_VA       0x00DB98C4
 #define NGB_ITEM_PTR_VA      0x00DB98E4
 #define NGB_NAME_VA          0x00D6B37C /* name entry of item 0x0CC */
 #define NGB_KIT1_ID          0x182
 #define NGB_KIT2_ID          0x0CC
-#define NGB_KIT3_ID          0x183
 #define NGB_KIT_SITE_VA      0x001537E8
 #define NGB_KIT_RESUME_VA    0x001537F0
 #define NGB_KIT_NAME_VA      0x00010F30
 #define NGB_KIT_NAME_LEN     0x10
 #define NGB_KIT_CAVE_VA      0x00010F40
 #define NGB_KIT_CAVE_LEN     0x39
+#define NGB_KIT_FILES_VA     0x00010F80
+#define NGB_RES_SITE_VA      0x001732B0
+#define NGB_RES_RESUME_VA    0x001732B6
+#define NGB_RES_CAVE_VA      0x00010F90
+#define NGB_RES_CAVE_LEN     0x21
 
 static const char ngb_kit_name[NGB_KIT_NAME_LEN] = "True Kitetsu";
 
@@ -150,12 +156,29 @@ static const uint8_t ngb_kit_cave_code[NGB_KIT_CAVE_LEN - 4] = {
     0xE9,                               /* 34 jmp NGB_KIT_RESUME_VA */
 };
 
-static const uint8_t ngb_res_kit2_orig[10] = {
-    0xA7, 0x05, 0x32, 0x03, 0xFF, 0xFF, 0xB2, 0x02, 0x47, 0x08,
-};
-static const uint8_t ngb_res_kit2_new[4] = {
+static const uint8_t ngb_kit_files[10] = {
     0xF5, 0x0C,                         /* actions: Kitetsu level 3 */
     0x3C, 0x03,                         /* model: True Dragon Sword */
+    0xFF, 0xFF, 0xB2, 0x02, 0x47, 0x08, /* the rest is common to both */
+};
+
+static const uint8_t ngb_res_site_orig[6] = {
+    0x53,                               /* push ebx */
+    0x55,                               /* push ebp */
+    0x8B, 0x6C, 0x24, 0x10,             /* mov ebp, [esp+0x10] */
+};
+
+static const uint8_t ngb_res_cave_code[NGB_RES_CAVE_LEN - 4] = {
+    0x66, 0x81, 0x7C, 0x24, 0x08, 0xCC, 0x00, /* 00 cmp word [esp+8], 0x0CC */
+    0x75, 0x0D,                         /* 07 jne orig */
+    0x80, 0x7C, 0x24, 0x04, 0x02,       /* 09 cmp byte [esp+4], 2 (items) */
+    0x75, 0x06,                         /* 0E jne orig */
+    0xB8, 0x80, 0x0F, 0x01, 0x00,       /* 10 mov eax, NGB_KIT_FILES_VA */
+    0xC3,                               /* 15 ret (caller pops) */
+    0x53,                               /* 16 orig: push ebx */
+    0x55,                               /* 17 push ebp */
+    0x8B, 0x6C, 0x24, 0x10,             /* 18 mov ebp, [esp+0x10] */
+    0xE9,                               /* 1C jmp NGB_RES_RESUME_VA */
 };
 /* descriptor bytes 0x1A..0x2B */
 static const uint8_t ngb_desc_kit1[18] = {
@@ -272,14 +295,23 @@ static bool guest_read32(CPUState *cpu, uint32_t va, uint32_t *v)
     return true;
 }
 
+/* jmp cave, padded with nops */
+static void build_jump(uint8_t *s, size_t len, uint32_t site, uint32_t cave)
+{
+    memset(s, 0x90, len);
+    s[0] = 0xE9;
+    put32(s + 1, cave - (site + 5));
+}
+
 static void apply_ngb_kitetsu(CPUState *cpu)
 {
-    uint32_t cert = 0, title = 0, base, hdr, tab, off;
-    uint32_t desc[3], ids[3] = { NGB_KIT1_ID, NGB_KIT2_ID, NGB_KIT3_ID };
-    uint8_t site[8], want_site[8], cave[NGB_KIT_CAVE_LEN];
-    uint8_t want_cave[NGB_KIT_CAVE_LEN], d[3][18], res[10], name[12];
-    char str[NGB_KIT_NAME_LEN];
-    static const uint8_t zero[NGB_KIT_CAVE_LEN];
+    uint32_t cert = 0, title = 0, base, off;
+    uint8_t site[8], want_site[8], site2[6], want_site2[6], d[18], name[12];
+    /* cave: name, damage stub, file numbers, lookup stub */
+    uint8_t cave[NGB_RES_CAVE_VA + NGB_RES_CAVE_LEN - NGB_KIT_NAME_VA];
+    uint8_t want[sizeof(cave)] = { 0 };
+    static const uint8_t zero[sizeof(cave)];
+    char str[8];
 
     if (!g_config.game_patches.ngb_kitetsu_mod) {
         return;
@@ -289,72 +321,62 @@ static void apply_ngb_kitetsu(CPUState *cpu)
         !guest_read32(cpu, cert + 8, &title) || title != NGB_TITLE_ID) {
         return;
     }
-
-    /* damage on equip */
     if (!guest_read(cpu, NGB_KIT_SITE_VA, site, sizeof(site)) ||
-        !guest_read(cpu, NGB_KIT_CAVE_VA, cave, sizeof(cave))) {
+        !guest_read(cpu, NGB_RES_SITE_VA, site2, sizeof(site2)) ||
+        !guest_read(cpu, NGB_KIT_NAME_VA, cave, sizeof(cave))) {
         return;
     }
-    memcpy(want_cave, ngb_kit_cave_code, sizeof(ngb_kit_cave_code));
-    put32(want_cave + sizeof(ngb_kit_cave_code),
-          NGB_KIT_RESUME_VA - (NGB_KIT_CAVE_VA + NGB_KIT_CAVE_LEN));
-    want_site[0] = 0xE9;
-    put32(want_site + 1, NGB_KIT_CAVE_VA - (NGB_KIT_SITE_VA + 5));
-    want_site[5] = want_site[6] = want_site[7] = 0x90;
+    build_jump(want_site, sizeof(want_site), NGB_KIT_SITE_VA, NGB_KIT_CAVE_VA);
+    build_jump(want_site2, sizeof(want_site2), NGB_RES_SITE_VA,
+               NGB_RES_CAVE_VA);
+
     if (memcmp(site, want_site, sizeof(site))) {
+        uint8_t *c = want + (NGB_KIT_CAVE_VA - NGB_KIT_NAME_VA);
+
         if (memcmp(site, ngb_kit_site_orig, sizeof(site)) ||
-            memcmp(cave, zero, sizeof(cave)) ||
-            !guest_read(cpu, NGB_KIT_NAME_VA, str, sizeof(str)) ||
-            memcmp(str, zero, sizeof(str))) {
+            memcmp(site2, ngb_res_site_orig, sizeof(site2)) ||
+            memcmp(cave, zero, sizeof(cave))) {
             return; /* different build of the game, or the cave is in use */
         }
-        if (!guest_write(cpu, NGB_KIT_NAME_VA, ngb_kit_name,
-                         sizeof(ngb_kit_name)) ||
-            !guest_write(cpu, NGB_KIT_CAVE_VA, want_cave, sizeof(want_cave)) ||
+        memcpy(want, ngb_kit_name, sizeof(ngb_kit_name));
+        memcpy(c, ngb_kit_cave_code, sizeof(ngb_kit_cave_code));
+        put32(c + sizeof(ngb_kit_cave_code),
+              NGB_KIT_RESUME_VA - (NGB_KIT_CAVE_VA + NGB_KIT_CAVE_LEN));
+        memcpy(want + (NGB_KIT_FILES_VA - NGB_KIT_NAME_VA), ngb_kit_files,
+               sizeof(ngb_kit_files));
+        c = want + (NGB_RES_CAVE_VA - NGB_KIT_NAME_VA);
+        memcpy(c, ngb_res_cave_code, sizeof(ngb_res_cave_code));
+        put32(c + sizeof(ngb_res_cave_code),
+              NGB_RES_RESUME_VA - (NGB_RES_CAVE_VA + NGB_RES_CAVE_LEN));
+        if (!guest_write(cpu, NGB_KIT_NAME_VA, want, sizeof(want)) ||
+            !guest_write(cpu, NGB_RES_SITE_VA, want_site2,
+                         sizeof(want_site2)) ||
             !guest_write(cpu, NGB_KIT_SITE_VA, want_site, sizeof(want_site))) {
             return;
         }
-        fprintf(stderr, "game_patches: Ninja Gaiden Black Kitetsu damage\n");
+        fprintf(stderr, "game_patches: Ninja Gaiden Black Kitetsu changes\n");
     }
 
-    /* second Kitetsu: wait until the item tables are loaded and pristine */
-    if (!guest_read32(cpu, NGB_ITEM_PTR_VA, &base) || base < 0x80000000) {
-        return;
-    }
-    for (int i = 0; i < 3; i++) {
-        if (!guest_read32(cpu, base + ids[i] * 4, &off) || !off ||
-            off >= 0x10000) {
-            return;
+    /* menu data, each only while it holds the original bytes */
+    if (guest_read32(cpu, NGB_ITEM_PTR_VA, &base) && base >= 0x80000000) {
+        if (guest_read32(cpu, base + NGB_KIT2_ID * 4, &off) && off &&
+            off < 0x10000 && guest_read(cpu, base + off + 0x1A, d, 18) &&
+            !memcmp(d, ngb_desc_kit2, 18)) {
+            guest_write(cpu, base + off + 0x1A, ngb_desc_kit3, 18);
         }
-        desc[i] = base + off + 0x1A;
-        if (!guest_read(cpu, desc[i], d[i], sizeof(d[i]))) {
-            return;
+        if (guest_read32(cpu, base + NGB_KIT1_ID * 4, &off) && off &&
+            off < 0x10000 && guest_read(cpu, base + off + 0x1A, d, 18) &&
+            !memcmp(d, ngb_desc_kit1, 18)) {
+            /* next level: 0x0CC -> 0x183 */
+            guest_write(cpu, base + off + 0x22, ngb_desc_kit2 + 8, 2);
         }
     }
-    if (!guest_read32(cpu, NGB_RES_PTR_VA, &base) || base < 0x80000000 ||
-        !guest_read32(cpu, base, &hdr) || hdr >= 0x10000 ||
-        !guest_read32(cpu, base + hdr + 0x10, &tab) || tab >= 0x10000 ||
-        !guest_read32(cpu, base + tab + NGB_KIT2_ID * 8, &off) || !off ||
-        off >= 0x10000 ||
-        !guest_read(cpu, base + off, res, sizeof(res)) ||
-        !guest_read(cpu, NGB_NAME_VA, name, sizeof(name))) {
-        return;
-    }
-    if (memcmp(d[0], ngb_desc_kit1, 18) || memcmp(d[1], ngb_desc_kit2, 18) ||
-        memcmp(d[2], ngb_desc_kit3, 18) ||
-        memcmp(res, ngb_res_kit2_orig, sizeof(res)) ||
-        lduw_le_p(name) != NGB_KIT2_ID ||
-        !guest_read(cpu, ldl_le_p(name + 4), str, 8) ||
-        memcmp(str, "Kitetsu", 8)) {
-        return; /* already changed, or not what we expect */
-    }
-    put32(name + 4, NGB_KIT_NAME_VA);
-    if (guest_write(cpu, base + off, ngb_res_kit2_new,
-                    sizeof(ngb_res_kit2_new)) &&
-        guest_write(cpu, desc[1], ngb_desc_kit3, 18) &&
-        guest_write(cpu, desc[0] + 8, ngb_desc_kit2 + 8, 2) &&
-        guest_write(cpu, NGB_NAME_VA, name, sizeof(name))) {
-        fprintf(stderr, "game_patches: Ninja Gaiden Black second Kitetsu\n");
+    if (guest_read(cpu, NGB_NAME_VA, name, sizeof(name)) &&
+        lduw_le_p(name) == NGB_KIT2_ID &&
+        guest_read(cpu, ldl_le_p(name + 4), str, sizeof(str)) &&
+        !memcmp(str, "Kitetsu", sizeof(str))) {
+        put32(name + 4, NGB_KIT_NAME_VA);
+        guest_write(cpu, NGB_NAME_VA, name, sizeof(name));
     }
 }
 
