@@ -110,7 +110,13 @@ static const uint8_t conker_cave_code[CONKER_CAVE_LEN - 4] = {
  * numbers {actions, model, -, sheath, motion} of the second Kitetsu are
  * returned by a hook in the lookup function (0x1732B0) instead of being
  * written to the table. The menu data is only cosmetic and is rewritten by
- * the timer when it is back to its original bytes:
+ * the timer when it is back to its original bytes.
+ *
+ * Kitetsu effects draw pieces 21..34 of the weapon model, but the True
+ * Dragon Sword's has 21 pieces (Kitetsu: 35) and the game does not check the
+ * index, so it crashes in most combos. The piece drawing function (0x1CA870)
+ * is made to skip pieces the model does not have.
+ *
  *  - descriptor: +0x1D..+0x2B levels, +0x22 next item in the upgrade chain
  *  - names: 12-byte entries {u16 id, u16 kind, char *en, char *jp}
  */
@@ -129,6 +135,11 @@ static const uint8_t conker_cave_code[CONKER_CAVE_LEN - 4] = {
 #define NGB_RES_RESUME_VA    0x001732B6
 #define NGB_RES_CAVE_VA      0x00010F90
 #define NGB_RES_CAVE_LEN     0x21
+#define NGB_PIECE_SITE_VA    0x001CA88D
+#define NGB_PIECE_RESUME_VA  0x001CA894
+#define NGB_PIECE_EXIT_VA    0x001CAC93
+#define NGB_PIECE_CAVE_VA    0x00010FC0
+#define NGB_PIECE_CAVE_LEN   0x1A
 
 static const char ngb_kit_name[NGB_KIT_NAME_LEN] = "True Kitetsu";
 
@@ -180,6 +191,24 @@ static const uint8_t ngb_res_cave_code[NGB_RES_CAVE_LEN - 4] = {
     0x8B, 0x6C, 0x24, 0x10,             /* 18 mov ebp, [esp+0x10] */
     0xE9,                               /* 1C jmp NGB_RES_RESUME_VA */
 };
+static const uint8_t ngb_piece_site_orig[7] = {
+    0x8D, 0x0C, 0x9A,                   /* lea ecx, [edx+ebx*4] */
+    0x57,                               /* push edi */
+    0x8B, 0x3C, 0x01,                   /* mov edi, [ecx+eax] (piece) */
+};
+
+static const uint8_t ngb_piece_cave_code[NGB_PIECE_CAVE_LEN] = {
+    0x8D, 0x0C, 0x9A,                   /* 00 lea ecx, [edx+ebx*4] */
+    0x57,                               /* 03 push edi */
+    0x3B, 0x58, 0x14,                   /* 04 cmp ebx, [eax+0x14] (count) */
+    0x73, 0x0C,                         /* 07 jae skip */
+    0x8B, 0x3C, 0x01,                   /* 09 mov edi, [ecx+eax] */
+    0x85, 0xFF,                         /* 0C test edi, edi */
+    0x74, 0x05,                         /* 0E jz skip */
+    0xE9, 0, 0, 0, 0,                   /* 10 jmp NGB_PIECE_RESUME_VA */
+    0xE9, 0, 0, 0, 0,                   /* 15 skip: jmp NGB_PIECE_EXIT_VA */
+};
+
 /* descriptor bytes 0x1A..0x2B */
 static const uint8_t ngb_desc_kit1[18] = {
     0xCC, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00, 0x01, 0xCC,
@@ -307,8 +336,9 @@ static void apply_ngb_kitetsu(CPUState *cpu)
 {
     uint32_t cert = 0, title = 0, base, off;
     uint8_t site[8], want_site[8], site2[6], want_site2[6], d[18], name[12];
-    /* cave: name, damage stub, file numbers, lookup stub */
-    uint8_t cave[NGB_RES_CAVE_VA + NGB_RES_CAVE_LEN - NGB_KIT_NAME_VA];
+    uint8_t site3[7], want_site3[7];
+    /* cave: name, damage stub, file numbers, lookup stub, piece stub */
+    uint8_t cave[NGB_PIECE_CAVE_VA + NGB_PIECE_CAVE_LEN - NGB_KIT_NAME_VA];
     uint8_t want[sizeof(cave)] = { 0 };
     static const uint8_t zero[sizeof(cave)];
     char str[8];
@@ -323,18 +353,22 @@ static void apply_ngb_kitetsu(CPUState *cpu)
     }
     if (!guest_read(cpu, NGB_KIT_SITE_VA, site, sizeof(site)) ||
         !guest_read(cpu, NGB_RES_SITE_VA, site2, sizeof(site2)) ||
+        !guest_read(cpu, NGB_PIECE_SITE_VA, site3, sizeof(site3)) ||
         !guest_read(cpu, NGB_KIT_NAME_VA, cave, sizeof(cave))) {
         return;
     }
     build_jump(want_site, sizeof(want_site), NGB_KIT_SITE_VA, NGB_KIT_CAVE_VA);
     build_jump(want_site2, sizeof(want_site2), NGB_RES_SITE_VA,
                NGB_RES_CAVE_VA);
+    build_jump(want_site3, sizeof(want_site3), NGB_PIECE_SITE_VA,
+               NGB_PIECE_CAVE_VA);
 
     if (memcmp(site, want_site, sizeof(site))) {
         uint8_t *c = want + (NGB_KIT_CAVE_VA - NGB_KIT_NAME_VA);
 
         if (memcmp(site, ngb_kit_site_orig, sizeof(site)) ||
             memcmp(site2, ngb_res_site_orig, sizeof(site2)) ||
+            memcmp(site3, ngb_piece_site_orig, sizeof(site3)) ||
             memcmp(cave, zero, sizeof(cave))) {
             return; /* different build of the game, or the cave is in use */
         }
@@ -348,7 +382,14 @@ static void apply_ngb_kitetsu(CPUState *cpu)
         memcpy(c, ngb_res_cave_code, sizeof(ngb_res_cave_code));
         put32(c + sizeof(ngb_res_cave_code),
               NGB_RES_RESUME_VA - (NGB_RES_CAVE_VA + NGB_RES_CAVE_LEN));
+        c = want + (NGB_PIECE_CAVE_VA - NGB_KIT_NAME_VA);
+        memcpy(c, ngb_piece_cave_code, sizeof(ngb_piece_cave_code));
+        put32(c + 0x11, NGB_PIECE_RESUME_VA - (NGB_PIECE_CAVE_VA + 0x15));
+        put32(c + 0x16, NGB_PIECE_EXIT_VA - (NGB_PIECE_CAVE_VA + 0x1A));
+        /* the piece check goes in before anything can load the new model */
         if (!guest_write(cpu, NGB_KIT_NAME_VA, want, sizeof(want)) ||
+            !guest_write(cpu, NGB_PIECE_SITE_VA, want_site3,
+                         sizeof(want_site3)) ||
             !guest_write(cpu, NGB_RES_SITE_VA, want_site2,
                          sizeof(want_site2)) ||
             !guest_write(cpu, NGB_KIT_SITE_VA, want_site, sizeof(want_site))) {
