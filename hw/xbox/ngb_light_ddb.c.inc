@@ -5,7 +5,7 @@
  * the game already treats it as one, but it has no name, picture, player
  * animations or techniques. While the player has it equipped it is given the
  * True Dragon Sword's action file, animations and techniques, the Dark Dragon
- * Blade's model, picture and description, and the Dark Dragon Blade's trail
+ * Blade's base damage (500), model, picture and description, and the Dark Dragon Blade's trail
  * texture and blending, also for the charged wave (trail kind 9), which that
  * sword does not have. The shock ring (common effect piece 0x7C) takes the
  * purple of its charge glow.
@@ -19,7 +19,7 @@
  */
 #define NGB_LDDB_CAVE_VA 0x00010B10
 
-static const uint8_t ngb_lddb_cave[0x396] = {
+static const uint8_t ngb_lddb_cave[0x3C0] = {
     /* 10B10: name */
     [0x000] =
     0x4C, 0x69, 0x67, 0x68, 0x74, 0x20, 0x44, 0x61,
@@ -249,6 +249,16 @@ static const uint8_t ngb_lddb_cave[0x396] = {
     0x75, 0x04,                          /* 10E9B jne 0x10ea1 */
     0x66, 0xBB, 0xC9, 0x00,              /* 10E9D mov bx, 0xc9 */
     0xE9, 0x5F, 0xCB, 0x2D, 0x00,        /* 10EA1 jmp 0x2eda05 */
+    /* 10EB0: base damage: 500 for the player, 135 for the enemy */
+    [0x3A0] =
+    0x66, 0x81, 0x7B, 0x50, 0x52, 0x01,  /* 10EB0 cmp word [ebx + 0x50], 0x152 */
+    0x75, 0x0E,                          /* 10EB6 jne 0x10ec6 */
+    0x80, 0x7B, 0x59, 0x00,              /* 10EB8 cmp byte [ebx + 0x59], 0 */
+    0x66, 0xBA, 0xF4, 0x01,              /* 10EBC mov dx, 0x1f4 */
+    0x74, 0x04,                          /* 10EC0 je 0x10ec6 */
+    0x66, 0xBA, 0x87, 0x00,              /* 10EC2 mov dx, 0x87 */
+    0xA0, 0x55, 0x97, 0x58, 0x00,        /* 10EC6 mov al, byte [0x589755] */
+    0xE9, 0xA4, 0x00, 0x00, 0x00,        /* 10ECB jmp 0x10f74 */
 };
 
 static const struct {
@@ -327,4 +337,8 @@ static const struct {
     { 0x001212B5, 2,
       { 0x52, 0x01 },
       { 0xC9, 0x00 } },
+    /* end of the Kitetsu damage stub */
+    { 0x00010F6F, 5,
+      { 0xA0, 0x55, 0x97, 0x58, 0x00 },
+      { 0xE9, 0x3C, 0xFF, 0xFF, 0xFF } },
 };
