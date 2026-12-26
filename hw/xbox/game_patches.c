@@ -98,7 +98,7 @@ static const uint8_t conker_cave_code[CONKER_CAVE_LEN - 4] = {
 };
 
 /*
- * Ninja Gaiden Black: Kitetsu changes (game_patches.ngb_kitetsu_mod).
+ * Ninja Gaiden Black: Kitetsu changes (game_patches.ngb_weapon_mods).
  *
  * Item 0x0CC (Kitetsu level 2) becomes a second Kitetsu: the level 3 action
  * file with the True Dragon Sword model, shown as level 3 under its own name.
@@ -332,6 +332,43 @@ static void build_jump(uint8_t *s, size_t len, uint32_t site, uint32_t cave)
     put32(s + 1, cave - (site + 5));
 }
 
+#include "ngb_light_ddb.c.inc"
+
+/* called with the game identified and the Kitetsu changes in place */
+static void apply_ngb_light_ddb(CPUState *cpu)
+{
+    static const uint8_t zero[sizeof(ngb_lddb_cave)];
+    uint8_t buf[sizeof(ngb_lddb_cave)];
+    int n = ARRAY_SIZE(ngb_lddb_edits);
+
+    if (!guest_read(cpu, ngb_lddb_edits[0].va, buf, ngb_lddb_edits[0].len) ||
+        !memcmp(buf, ngb_lddb_edits[0].patch, ngb_lddb_edits[0].len)) {
+        return; /* already applied */
+    }
+    for (int i = 0; i < n; i++) {
+        if (!guest_read(cpu, ngb_lddb_edits[i].va, buf,
+                        ngb_lddb_edits[i].len) ||
+            memcmp(buf, ngb_lddb_edits[i].orig, ngb_lddb_edits[i].len)) {
+            return;
+        }
+    }
+    if (!guest_read(cpu, NGB_LDDB_CAVE_VA, buf, sizeof(buf)) ||
+        memcmp(buf, zero, sizeof(buf)) ||
+        !guest_write(cpu, NGB_LDDB_CAVE_VA, ngb_lddb_cave,
+                     sizeof(ngb_lddb_cave))) {
+        return;
+    }
+    /* the first edit makes the item usable and marks the patch as applied */
+    for (int i = n - 1; i >= 0; i--) {
+        if (!guest_write(cpu, ngb_lddb_edits[i].va, ngb_lddb_edits[i].patch,
+                         ngb_lddb_edits[i].len)) {
+            return;
+        }
+    }
+    fprintf(stderr, "game_patches: Ninja Gaiden Black Light Dark Dragon "
+            "Blade\n");
+}
+
 static void apply_ngb_kitetsu(CPUState *cpu)
 {
     uint32_t cert = 0, title = 0, base, off;
@@ -343,7 +380,7 @@ static void apply_ngb_kitetsu(CPUState *cpu)
     static const uint8_t zero[sizeof(cave)];
     char str[8];
 
-    if (!g_config.game_patches.ngb_kitetsu_mod) {
+    if (!g_config.game_patches.ngb_weapon_mods) {
         return;
     }
     if (!guest_read32(cpu, XBE_CERT_PTR_VA, &cert) ||
@@ -397,6 +434,8 @@ static void apply_ngb_kitetsu(CPUState *cpu)
         }
         fprintf(stderr, "game_patches: Ninja Gaiden Black Kitetsu changes\n");
     }
+
+    apply_ngb_light_ddb(cpu);
 
     /* menu data, each only while it holds the original bytes */
     if (guest_read32(cpu, NGB_ITEM_PTR_VA, &base) && base >= 0x80000000) {

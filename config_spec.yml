@@ -407,9 +407,10 @@ game_patches:
   ngb_damage_percent:
     type: integer
     default: 100
-  # Ninja Gaiden Black (USA): Kitetsu with True Dragon Sword damage, and item
-  # 0x0CC as a second Kitetsu with the True Dragon Sword model
-  ngb_kitetsu_mod:
+  # Ninja Gaiden Black (USA): Kitetsu with True Dragon Sword damage, item 0x0CC
+  # as a second Kitetsu with the True Dragon Sword model, and item 0x152 as a
+  # one-handed Dark Dragon Blade with the True Dragon Sword moves
+  ngb_weapon_mods:
     type: bool
     default: false
   # Conker: Live & Reloaded (USA): answer the game's IsBadReadPtr pointer
