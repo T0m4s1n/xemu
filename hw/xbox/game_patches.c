@@ -97,6 +97,80 @@ static const uint8_t conker_cave_code[CONKER_CAVE_LEN - 4] = {
     0xE9,                               /* 5D jmp CONKER_RESUME_VA */
 };
 
+/*
+ * Ninja Gaiden Black: Kitetsu changes (game_patches.ngb_kitetsu_mod).
+ *
+ * Item 0x0CC (Kitetsu level 2) becomes a second Kitetsu: the level 3 action
+ * file with the True Dragon Sword model, shown as level 3 under its own name.
+ * Item 0x182 (level 1) then upgrades straight to 0x183 (level 3). The base
+ * damage of any Kitetsu held by the player is raised to that of the True
+ * Dragon Sword where the game copies it on equip (0x1537E8).
+ *
+ * Item data (loaded from disc, found through the game's own pointers):
+ *  - resources: 5 u16 file numbers {actions, model, ...} per item variant
+ *  - descriptor: +0x1D..+0x2B levels, +0x22 next item in the upgrade chain
+ *  - names: 12-byte entries {u16 id, u16 kind, char *en, char *jp}
+ */
+#define NGB_RES_PTR_VA       0x00DB98C4
+#define NGB_ITEM_PTR_VA      0x00DB98E4
+#define NGB_NAME_VA          0x00D6B37C /* name entry of item 0x0CC */
+#define NGB_KIT1_ID          0x182
+#define NGB_KIT2_ID          0x0CC
+#define NGB_KIT3_ID          0x183
+#define NGB_KIT_SITE_VA      0x001537E8
+#define NGB_KIT_RESUME_VA    0x001537F0
+#define NGB_KIT_NAME_VA      0x00010F30
+#define NGB_KIT_NAME_LEN     0x10
+#define NGB_KIT_CAVE_VA      0x00010F40
+#define NGB_KIT_CAVE_LEN     0x39
+
+static const char ngb_kit_name[NGB_KIT_NAME_LEN] = "True Kitetsu";
+
+static const uint8_t ngb_kit_site_orig[8] = {
+    0x66, 0x8B, 0x10,                   /* mov dx, [eax] (base damage) */
+    0xA0, 0x55, 0x97, 0x58, 0x00,       /* mov al, [0x589755] (difficulty) */
+};
+
+static const uint8_t ngb_kit_cave_code[NGB_KIT_CAVE_LEN - 4] = {
+    0x66, 0x8B, 0x10,                   /* 00 mov dx, [eax] */
+    0x80, 0x7B, 0x59, 0x00,             /* 03 cmp byte [ebx+0x59], 0 (owner) */
+    0x75, 0x26,                         /* 07 jne out (not the player) */
+    0x66, 0x8B, 0x4B, 0x50,             /* 09 mov cx, [ebx+0x50] (item) */
+    0x66, 0x81, 0xF9, 0x83, 0x01,       /* 0D cmp cx, 0x183 */
+    0x74, 0x0E,                         /* 12 je kit */
+    0x66, 0x81, 0xF9, 0xCC, 0x00,       /* 14 cmp cx, 0x0CC */
+    0x74, 0x07,                         /* 19 je kit */
+    0x66, 0x81, 0xF9, 0x82, 0x01,       /* 1B cmp cx, 0x182 */
+    0x75, 0x0D,                         /* 20 jne out */
+    0x66, 0x81, 0xFA, 0x2C, 0x01,       /* 22 kit: cmp dx, 300 */
+    0x73, 0x06,                         /* 27 jae out */
+    0x66, 0xBA, 0x2C, 0x01,             /* 29 mov dx, 300 */
+    0x90, 0x90,                         /* 2D */
+    0xA0, 0x55, 0x97, 0x58, 0x00,       /* 2F out: mov al, [0x589755] */
+    0xE9,                               /* 34 jmp NGB_KIT_RESUME_VA */
+};
+
+static const uint8_t ngb_res_kit2_orig[10] = {
+    0xA7, 0x05, 0x32, 0x03, 0xFF, 0xFF, 0xB2, 0x02, 0x47, 0x08,
+};
+static const uint8_t ngb_res_kit2_new[4] = {
+    0xF5, 0x0C,                         /* actions: Kitetsu level 3 */
+    0x3C, 0x03,                         /* model: True Dragon Sword */
+};
+/* descriptor bytes 0x1A..0x2B */
+static const uint8_t ngb_desc_kit1[18] = {
+    0xCC, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00, 0x01, 0xCC,
+    0x00, 0x01, 0x00, 0x0B, 0x00, 0x0E, 0x00, 0x00, 0x00,
+};
+static const uint8_t ngb_desc_kit2[18] = {
+    0xCC, 0x00, 0x00, 0x0E, 0x01, 0x01, 0x01, 0x01, 0x83,
+    0x01, 0x01, 0x00, 0x0B, 0x00, 0xFC, 0x00, 0xFF, 0xFF,
+};
+static const uint8_t ngb_desc_kit3[18] = {
+    0xCC, 0x00, 0x00, 0x0E, 0x02, 0x02, 0x02, 0x00, 0xFF,
+    0xFF, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
 static QEMUTimer *patch_timer;
 
 static bool guest_read(CPUState *cpu, uint32_t va, void *buf, size_t len)
@@ -186,6 +260,101 @@ static void apply_ngb_patch(CPUState *cpu, run_on_cpu_data data)
         guest_write(cpu, NGB_SITE_VA, want_site, sizeof(want_site))) {
         fprintf(stderr, "game_patches: Ninja Gaiden Black damage x%d%%\n",
                 percent);
+    }
+}
+
+static bool guest_read32(CPUState *cpu, uint32_t va, uint32_t *v)
+{
+    if (!guest_read(cpu, va, v, 4)) {
+        return false;
+    }
+    *v = le32_to_cpu(*v);
+    return true;
+}
+
+static void apply_ngb_kitetsu(CPUState *cpu)
+{
+    uint32_t cert = 0, title = 0, base, hdr, tab, off;
+    uint32_t desc[3], ids[3] = { NGB_KIT1_ID, NGB_KIT2_ID, NGB_KIT3_ID };
+    uint8_t site[8], want_site[8], cave[NGB_KIT_CAVE_LEN];
+    uint8_t want_cave[NGB_KIT_CAVE_LEN], d[3][18], res[10], name[12];
+    char str[NGB_KIT_NAME_LEN];
+    static const uint8_t zero[NGB_KIT_CAVE_LEN];
+
+    if (!g_config.game_patches.ngb_kitetsu_mod) {
+        return;
+    }
+    if (!guest_read32(cpu, XBE_CERT_PTR_VA, &cert) ||
+        cert < 0x10000 || cert >= 0x11000 ||
+        !guest_read32(cpu, cert + 8, &title) || title != NGB_TITLE_ID) {
+        return;
+    }
+
+    /* damage on equip */
+    if (!guest_read(cpu, NGB_KIT_SITE_VA, site, sizeof(site)) ||
+        !guest_read(cpu, NGB_KIT_CAVE_VA, cave, sizeof(cave))) {
+        return;
+    }
+    memcpy(want_cave, ngb_kit_cave_code, sizeof(ngb_kit_cave_code));
+    put32(want_cave + sizeof(ngb_kit_cave_code),
+          NGB_KIT_RESUME_VA - (NGB_KIT_CAVE_VA + NGB_KIT_CAVE_LEN));
+    want_site[0] = 0xE9;
+    put32(want_site + 1, NGB_KIT_CAVE_VA - (NGB_KIT_SITE_VA + 5));
+    want_site[5] = want_site[6] = want_site[7] = 0x90;
+    if (memcmp(site, want_site, sizeof(site))) {
+        if (memcmp(site, ngb_kit_site_orig, sizeof(site)) ||
+            memcmp(cave, zero, sizeof(cave)) ||
+            !guest_read(cpu, NGB_KIT_NAME_VA, str, sizeof(str)) ||
+            memcmp(str, zero, sizeof(str))) {
+            return; /* different build of the game, or the cave is in use */
+        }
+        if (!guest_write(cpu, NGB_KIT_NAME_VA, ngb_kit_name,
+                         sizeof(ngb_kit_name)) ||
+            !guest_write(cpu, NGB_KIT_CAVE_VA, want_cave, sizeof(want_cave)) ||
+            !guest_write(cpu, NGB_KIT_SITE_VA, want_site, sizeof(want_site))) {
+            return;
+        }
+        fprintf(stderr, "game_patches: Ninja Gaiden Black Kitetsu damage\n");
+    }
+
+    /* second Kitetsu: wait until the item tables are loaded and pristine */
+    if (!guest_read32(cpu, NGB_ITEM_PTR_VA, &base) || base < 0x80000000) {
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!guest_read32(cpu, base + ids[i] * 4, &off) || !off ||
+            off >= 0x10000) {
+            return;
+        }
+        desc[i] = base + off + 0x1A;
+        if (!guest_read(cpu, desc[i], d[i], sizeof(d[i]))) {
+            return;
+        }
+    }
+    if (!guest_read32(cpu, NGB_RES_PTR_VA, &base) || base < 0x80000000 ||
+        !guest_read32(cpu, base, &hdr) || hdr >= 0x10000 ||
+        !guest_read32(cpu, base + hdr + 0x10, &tab) || tab >= 0x10000 ||
+        !guest_read32(cpu, base + tab + NGB_KIT2_ID * 8, &off) || !off ||
+        off >= 0x10000 ||
+        !guest_read(cpu, base + off, res, sizeof(res)) ||
+        !guest_read(cpu, NGB_NAME_VA, name, sizeof(name))) {
+        return;
+    }
+    if (memcmp(d[0], ngb_desc_kit1, 18) || memcmp(d[1], ngb_desc_kit2, 18) ||
+        memcmp(d[2], ngb_desc_kit3, 18) ||
+        memcmp(res, ngb_res_kit2_orig, sizeof(res)) ||
+        lduw_le_p(name) != NGB_KIT2_ID ||
+        !guest_read(cpu, ldl_le_p(name + 4), str, 8) ||
+        memcmp(str, "Kitetsu", 8)) {
+        return; /* already changed, or not what we expect */
+    }
+    put32(name + 4, NGB_KIT_NAME_VA);
+    if (guest_write(cpu, base + off, ngb_res_kit2_new,
+                    sizeof(ngb_res_kit2_new)) &&
+        guest_write(cpu, desc[1], ngb_desc_kit3, 18) &&
+        guest_write(cpu, desc[0] + 8, ngb_desc_kit2 + 8, 2) &&
+        guest_write(cpu, NGB_NAME_VA, name, sizeof(name))) {
+        fprintf(stderr, "game_patches: Ninja Gaiden Black second Kitetsu\n");
     }
 }
 
@@ -290,6 +459,7 @@ static void apply_conker_patch(CPUState *cpu)
 static void apply_patches(CPUState *cpu, run_on_cpu_data data)
 {
     apply_ngb_patch(cpu, data);
+    apply_ngb_kitetsu(cpu);
     apply_conker_patch(cpu);
 }
 
